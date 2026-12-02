@@ -4,6 +4,8 @@ All notable changes to the jev skill. Newest first.
 
 ## Unreleased
 
+## 1.7.1
+
 - `spawn.py`: rename `--dan-said` to `--user-said` and the logged field `dan_said` to `user_said`. The old flag still works as a hidden alias.
 
 ## 1.7.0
