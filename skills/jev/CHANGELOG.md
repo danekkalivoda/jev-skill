@@ -4,6 +4,8 @@ All notable changes to the jev skill. Newest first.
 
 ## Unreleased
 
+- `spawn.py`: rename `--dan-said` to `--user-said` and the logged field `dan_said` to `user_said`. The old flag still works as a hidden alias.
+
 ## 1.7.0
 
 - Add optional `agents.claude_only.agent` (same spec shape as a tier entry) to route `claude_only` exceptions (browser, reviews, topics) to another agent/model (such as `codex` or `antigravity` Gemini) instead of plain `claude`, so `jev` works with any subscription mix. Document single- and multi-subscription configs in `README.md` and `SKILL.md`.

@@ -50,7 +50,7 @@ You do not pick models by feel. That is the point of this skill: orchestrators p
    The new tier is at least `prev_tier` + 1. It escalates to the user only when `prev_tier` was 3.
    Improve the brief with what you learned from the failure.
    A fix round after a review is not a failure. Send the review findings back to the same subagent with SendMessage. Do not route a new task.
-   At most **3 fix rounds** on the same task (Dan's project leads use 2, see rizeni-sub-agentu): if the task still does not pass after 3 fix rounds, stop and ask the user (escalate) — do not start round 4.
+   At most **3 fix rounds** on the same task (stricter setups may use 2): if the task still does not pass after 3 fix rounds, stop and ask the user (escalate) — do not start round 4.
 7. **Integrate** and report to the user: what was done, which tiers ran, what failed and why.
    If a fallback model was used, say once which model ran instead.
 
@@ -67,7 +67,7 @@ python3 ~/.agents/skills/jev/spawn.py \
 - `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, and prints `agent`, `model`, `reasons` and `dispatchId` as JSON.
 - If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
 - **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` to start `decision["alternate"]` (fails clearly if `alternate` is `null`). Use only after a subscription/quota limit, never for a launch error.
-- **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --dan-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
+- **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --user-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
 - A `max_concurrent` cap on custom agents counts every live Claude session on that backend, however it was started, so never start such a session outside `spawn.py`, and close finished custom-agent terminals (below) or they keep occupying a slot.
 
 **Outside Orca** (or when using `route.py` directly): every decision names the agent to start in `agent` (`claude`, `codex`, `antigravity`, or a user-defined agent), with `model` and `effort` for the built-in agents.

@@ -263,9 +263,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tier-reason", help="Reason for --min-tier (required when --min-tier is set)")
     parser.add_argument("--on", metavar="SERVER", help="Remote Orca server for worker-start")
     parser.add_argument("--use-alternate", action="store_true", help="Re-route and start decision['alternate'] (usage-limit retry only)")
-    parser.add_argument("--override-agent", help="Explicit agent named by Dan (requires --override-model and --dan-said)")
-    parser.add_argument("--override-model", help="Explicit model named by Dan (requires --override-agent and --dan-said)")
-    parser.add_argument("--dan-said", help="Quote of Dan's words naming the model (required with --override-*)")
+    parser.add_argument("--override-agent", help="Explicit agent named by the user (requires --override-model and --user-said)")
+    parser.add_argument("--override-model", help="Explicit model named by the user (requires --override-agent and --user-said)")
+    parser.add_argument("--user-said", help="Quote of the user's words naming the model (required with --override-*)")
+    parser.add_argument("--dan-said", dest="user_said", help=argparse.SUPPRESS)  # old name, kept for 1.7.0 callers
     parser.add_argument("--dry-run", action="store_true", help="Route and print what would be started without starting a worker")
     return parser
 
@@ -279,11 +280,11 @@ def main(argv: list[str] | None = None) -> int:
     args.spec_file = str(spec_path)
 
     custom = route.AGENTS["custom"]
-    override_fields = (args.override_agent, args.override_model, args.dan_said)
+    override_fields = (args.override_agent, args.override_model, args.user_said)
     is_override = any(v is not None for v in override_fields)
     if is_override:
         if not all(isinstance(v, str) and v.strip() for v in override_fields):
-            parser.error("--override-agent, --override-model and --dan-said must all be provided and non-empty")
+            parser.error("--override-agent, --override-model and --user-said must all be provided and non-empty")
         if args.use_alternate:
             parser.error("--use-alternate cannot be combined with --override-agent")
         valid_agents = (*route.BUILTIN_AGENTS, *custom)
@@ -309,14 +310,14 @@ def main(argv: list[str] | None = None) -> int:
         model: str | None = args.override_model.strip()
         effort: str | None = None
         tier: int | None = None
-        reasons = [f"override (dan said: {args.dan_said.strip()})"]
+        reasons = [f"override (user said: {args.user_said.strip()})"]
         hint_name: str | None = None
         if not args.dry_run:
             route.log_entry({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "cwd": os.getcwd(),
                 "source": "override",
-                "dan_said": args.dan_said.strip(),
+                "user_said": args.user_said.strip(),
                 "task_title": args.task_title,
                 "decisions": [{"id": "t1", "agent": agent, "model": model, "effort": None, "reasons": reasons}],
             })

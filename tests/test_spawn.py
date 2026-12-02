@@ -138,13 +138,13 @@ class Spawn(unittest.TestCase):
                     "--worktree", "path:/repo", "--task-title", "SUB: review",
                     "--spec-file", str(spec), "--brief", "Review auth patch",
                     "--kind", "review", "--read-only", "--browser",
-                    "--min-tier", "1", "--min-tier-reason", "Dan: no studio",
+                    "--min-tier", "1", "--min-tier-reason", "user: no studio",
                     "--on", "mac-studio",
                 ])
             self.assertEqual(code, 0, err)
             self.assertEqual(rt.call_args.args[0], [{
                 "id": "t1", "brief": "Review auth patch", "kind": "review",
-                "read_only": True, "browser": True, "min_tier": 1, "min_tier_reason": "Dan: no studio",
+                "read_only": True, "browser": True, "min_tier": 1, "min_tier_reason": "user: no studio",
             }])
             self.assertEqual(cli.call_args.args, (
                 "orchestration", "worker-start", "--task-title", "SUB: review",
@@ -207,7 +207,13 @@ class Spawn(unittest.TestCase):
             self.assertIn("alternate", err.lower())
             cli.assert_not_called()
 
-    def test_override_requires_dan_said_and_logs_decision(self):
+    def test_old_dan_said_flag_still_works(self):
+        args = spawn.build_parser().parse_args([
+            "--worktree", "current", "--task-title", "SUB: x", "--spec-file", "s.md", "--brief", "b",
+            "--override-agent", "claude", "--override-model", "opus", "--dan-said", "use opus"])
+        self.assertEqual(args.user_said, "use opus")
+
+    def test_override_requires_user_said_and_logs_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
             spec = Path(tmp) / "spec.md"
             spec.write_text("GOAL: task\n", encoding="utf-8")
@@ -224,7 +230,7 @@ class Spawn(unittest.TestCase):
                     mock.patch.object(spawn, "orca", return_value={"dispatchId": "ctx_ov"}) as cli:
                 code, out, err = self._run_main([
                     "--worktree", "current", "--task-title", "SUB: x", "--spec-file", str(spec),
-                    "--override-agent", "claude", "--override-model", "opus", "--dan-said", "pusť to na opus",
+                    "--override-agent", "claude", "--override-model", "opus", "--user-said", "pusť to na opus",
                 ])
             self.assertEqual(code, 0, err)
             rt.assert_not_called()
@@ -232,7 +238,7 @@ class Spawn(unittest.TestCase):
             self.assertEqual(json.loads(out)["dispatchId"], "ctx_ov")
             logged = json.loads(log_file.read_text(encoding="utf-8").strip())
             self.assertEqual(logged["source"], "override")
-            self.assertEqual(logged["dan_said"], "pusť to na opus")
+            self.assertEqual(logged["user_said"], "pusť to na opus")
 
     def test_studio_path_routed_keeps_terminal_and_capacity(self):
         with tempfile.TemporaryDirectory() as tmp:
