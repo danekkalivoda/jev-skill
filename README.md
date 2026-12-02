@@ -59,9 +59,10 @@ Each task has `id` and `brief`. These are optional:
 | `prev_tier` | 0 to 3. The tier that just failed. With `attempt` above 0 the retry goes to at least `prev_tier + 1` instead of adding `attempt` to a fresh rating. Ask the user only when `prev_tier` is 3. |
 | `min_tier`, `min_tier_reason` | A floor set by the orchestrator. |
 | `max_tier`, `max_tier_reason` | A cap, for when the user asks for a cheaper model. Applied last, and it wins over `min_tier`. The reason goes into `reasons`. |
-| `kind` | What the task is. Any word of it that is a listed kind counts (`Review `, `code-review`). `review`, `check`, `critic` or `advisor` stay on Claude when agent settings send work to Codex (see [Agents](#agents-claude-or-codex)). |
+| `kind` | What the task is. Any word of it that is a listed kind counts (`Review `, `code-review`). `review`, `check`, `critic` and `advisor` stay on Claude by default (see [Agents](#agents)). |
 | `read_only` | `true` when the task changes no files. Can use its own agent settings. |
-| `agent`, `agent_reason` | `claude` or `codex`: the user asked for this agent for this task. Wins over the settings. |
+| `browser` | `true` when the task needs verification in a browser (Aside, real clicks or drags, screenshots that must be read). Such a task stays on Claude (see [Agents](#agents)). |
+| `agent`, `agent_reason` | `claude`, `codex`, `antigravity`, or a user-defined agent name, and the reason the user asked for it. An explicit request wins over the settings. |
 
 ## Settings
 
@@ -102,10 +103,9 @@ create `~/.config/jev/settings.json`:
 { "topics": { "money": { "weight": 2, "description": "payments, invoices, prices or other handling of money" } } }
 ```
 
-### Agents: Claude or Codex
+### Agents
 
-By default every task goes to Claude. The `agents` section sends tasks to Codex (your ChatGPT subscription) instead.
-It only picks who runs the task. The tier is chosen first and never changes because of it.
+Claude is the default. The `agents` section picks who runs the task after the tier is final.
 
 ```json
 {
@@ -118,7 +118,7 @@ It only picks who runs the task. The tier is chosen first and never changes beca
       "3": "claude"
     },
     "read_only": { "tiers": { "2": "codex" } },
-    "claude_only": { "topics": ["security", "visual"], "kinds": ["review", "check", "critic", "advisor"] },
+    "claude_only": { "topics": ["security", "visual"], "kinds": ["review", "check", "critic", "advisor"], "browser": true },
     "fallback": true
   }
 }
@@ -126,20 +126,94 @@ It only picks who runs the task. The tier is chosen first and never changes beca
 
 | Key | Meaning |
 | --- | --- |
-| `default` | Agent for a tier not listed in `tiers`. Default `claude`. |
-| `tiers` | Per tier `"0"` to `"3"`: an agent name, or an object with `agent` and optional `model` and `effort`. A Claude `model` is `haiku`, `sonnet`, `opus` or `fable` (full `claude-...` names are refused with a warning, because Claude Code's Agent tool takes only these aliases). A Codex `model` is a family (`luna`, `sol`, `astra`, `terra`, resolved to the newest listed one) or a full `gpt-...` name. Without `model` or `effort` the tier's own model from `models.json` is used. Efforts: Claude `low` to `max`, Codex `low` to `ultra`. |
-| `read_only` | Same `tiers`, used instead for tasks with `"read_only": true`. Tiers not listed there use the main `tiers`. |
-| `claude_only.topics` | Topics (they must have a weight above 0 in `topics`) that always stay on Claude when Jev's score reaches the topic threshold. If Jev is down, topic scores are unknown and the task stays on Claude. Default none. |
-| `claude_only.kinds` | Task kinds that always stay on Claude. Default `review`, `check`, `critic`, `advisor`. `[]` turns it off. |
-| `fallback` | `true` (default): each decision names an `alternate` agent for the case where the chosen one hits its subscription limit. `false`: no alternate. |
+| `default` | Agent name or spec for a tier not listed in `tiers`. Default `claude`. |
+| `tiers` | For each tier `"0"` to `"3"`, give an agent name or a spec (`{"agent": "…", "model": "…"}`). Claude accepts the aliases `haiku`, `sonnet`, `opus`, and `fable`. Codex accepts a family (`luna`, `sol`, `astra`, `terra`) or a full `gpt-...` name. Antigravity accepts a full `gemini-...` id from `agy models` (default `gemini-4-neon-low` to `-xhigh` by tier) and takes no `effort`. Defaults come from `models.json`. Claude and Codex specs may include `effort` (`low` to `max` for Claude, `low` to `ultra` for Codex). |
+| `read_only` | Agent name or spec for all tasks with `"read_only": true`, or a `tiers` object that overrides only the listed tiers for those tasks. |
+| `claude_only.topics` | Topics (they must have a weight above 0 in `topics`) that always stay on the `claude_only` agent (Claude by default) when Jev's score reaches the topic threshold. If Jev is down, topic scores are unknown and the task stays there. Default none. |
+| `claude_only.kinds` | Task kinds that always stay on the `claude_only` agent. Default `review`, `check`, `critic`, `advisor`. `[]` turns it off. |
+| `claude_only.browser` | Tasks with `"browser": true` always stay on the `claude_only` agent, because custom and local agents get stuck on browser verification. Default `true`; `false` turns it off. |
+| `claude_only.agent` | Optional agent name or spec (same shape as a `tiers` entry) for `claude_only` exceptions instead of plain `claude`. Default unset (plain `claude`). |
+| `claude_only.min_tier` | Lowest tier for those kinds, for example `2` so reviews always run on Opus or Fable. Default none. A user `max_tier` still wins. This is the only agent setting that changes a tier. |
+| `fallback` | `true` (default) enables quota alternates. `false` disables them. An agent name or spec sets the quota alternate, subject to the rules below. A built-in agent there (`codex`, `antigravity`, `claude`) applies to every agent, custom agents included; a custom agent only to Claude and Codex. |
+| `second_opinion` | Optional read-only second opinion due after a task finishes, in addition to the normal Claude review (never replaces it). Object with `agent`, optional `model`/`effort`, and `when` (`{"min_tier": 3, "min_risky": 0.7}`); `false` turns it off. Default off. Skips `claude_only` kinds. |
 
-A task that hits an exception has `alternate: null`, whichever agent the tier names, so a limit on Claude never moves it to Codex. A topic with no score (Jev down or no answer) counts as a match. An explicit task `agent` beats the exceptions; overriding one adds a warning, and so does an `agent` that is not `claude` or `codex`.
+A task that hits an exception or explicitly requests an agent has `alternate: null`. An explicit task `agent` beats the exceptions. Overriding an exception or naming an unknown agent adds a warning.
 The same keys in a project `.jev.json` win over the user file: `tiers` merge tier by tier, lists and `fallback` are replaced.
 
-Each decision then has `agent` (`claude` or `codex`), `model`, `effort` (null when not set), and `alternate`
-(`{"agent", "model", "effort"}` of the other agent, or null when `fallback` is off, an exception applies, or the task named its agent).
-`claude` and `codex` stay as before. `reasons` says why the agent was chosen, and the decision log keeps it for comparing the two.
-Without an `agents` section: `agent` is `claude`, `alternate` is null, and nothing else changes.
+Each decision has `agent`, `model`, `effort`, `alternate`, and `reasons`. Quota alternates default to Codex for Claude and to the tier's Claude model for Codex, Antigravity and custom agents. Set `"fallback": "antigravity"` to use Gemini Neon instead of Codex for Claude. Antigravity runs only as the interactive `agy` TUI in an Orca terminal; headless print mode (`agy -p`, `--print`, stream-json) is against Google's terms for third-party tools, so the skill never uses it. Claude uses Codex if `fallback` names a custom agent with a capacity limit.
+
+#### Configure for your subscriptions
+
+`jev` works with any combination of subscriptions in `~/.config/jev/settings.json`.
+
+**Claude only** (default — no `agents` section needed, or set `"fallback": false` if you do not have Codex):
+```json
+{ "agents": { "default": "claude", "fallback": false } }
+```
+
+**Codex only** (no Claude Code subscription):
+```json
+{
+  "agents": {
+    "default": "codex",
+    "claude_only": { "agent": "codex" },
+    "fallback": false
+  }
+}
+```
+
+**Antigravity only** (Gemini tiers, with a higher Gemini model for reviews/security/browser):
+```json
+{
+  "agents": {
+    "default": "antigravity",
+    "claude_only": { "agent": { "agent": "antigravity", "model": "gemini-4-neon-high" } },
+    "fallback": false
+  }
+}
+```
+
+**A mix** (for example Codex on cheap tiers, Claude on hard tiers and reviews, Antigravity as quota fallback):
+```json
+{
+  "agents": {
+    "tiers": { "0": "codex", "1": "codex", "2": "claude", "3": "claude" },
+    "fallback": "antigravity"
+  }
+}
+```
+
+#### Custom agents
+
+Define `agents.custom` in your user settings (`~/.config/jev/settings.json` or `JEV_SETTINGS`). Project `.jev.json` files can select these agents. The names `claude`, `codex` and `antigravity` are reserved.
+This example assumes you have commands named `local-worker` for your local OpenAI- or Anthropic-compatible server, and `cloud-worker` for an Ollama-style cloud proxy.
+
+```json
+{
+  "agents": {
+    "custom": {
+      "local": {
+        "launch": "local-worker",
+        "health_url": "http://127.0.0.1:9000/v1/models",
+        "max_concurrent": 2,
+        "overflow": "cloud",
+        "when_down": "cloud"
+      },
+      "cloud": {
+        "launch": "cloud-worker",
+        "health_url": "http://127.0.0.1:9001/v1/models"
+      }
+    },
+    "tiers": { "0": "local", "1": "local" }
+  }
+}
+```
+
+Only `launch` is required. Set `model` to optionally label the model in the decision. `launch` is the command prefix for Claude Code or a CLI that accepts `-p`. Keep credentials in the launcher environment since the decision log includes `launch`.
+Set `health_url` to enable a health check. Any HTTP response counts as up. The router checks each selected URL, including the `overflow` agent of a capped one, at most once per run and follows `when_down` on failure. Set `JEV_SKIP_AGENT_HEALTH=1` for offline tests.
+Set `max_concurrent` to emit a capacity limit and an `overflow` launch spec. Omitted `overflow` and `when_down` targets default to Claude at the selected tier.
+
+In Orca, start a custom agent with `python3 ~/.agents/skills/jev/spawn.py --agent <name> --worktree <selector> --task-title "SUB: ..." --spec-file <path> --tier <tier>` (`--item <n>` is optional). The helper checks health and available capacity, follows the configured fallbacks, and returns the actual agent and dispatch ID as JSON. Use `alternate` only for quota stops.
 
 A project can have its own `.jev.json` in its root. Its values win over the user file; topics are merged.
 Set `JEV_SETTINGS` to read the user settings from another path.

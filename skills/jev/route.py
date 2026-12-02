@@ -4,11 +4,12 @@
 Input (stdin, JSON):
   {"tasks": [{"id": "a", "brief": "English task description", "attempt": 0, "prev_tier": null,
               "min_tier": null, "min_tier_reason": null, "max_tier": null, "max_tier_reason": null,
-              "kind": null, "read_only": false, "agent": null, "agent_reason": null}]}
+              "kind": null, "read_only": false, "browser": false, "agent": null, "agent_reason": null}]}
 All fields except id and brief are optional. prev_tier (0-3) is the tier that failed: a retry then goes to at least
 prev_tier + 1. max_tier (0-3) caps the result when the user asked for a cheaper model; it wins over min_tier.
 Output (stdout, JSON): one decision per task, with the model to use in Claude Code and in Codex,
-plus "agent" ("claude" or "codex"), "model", "effort" and "alternate" (which agent to start, see the `agents` setting),
+plus "agent" (claude, codex, antigravity or a custom name), "model", "effort" and "alternate" (see the `agents` setting),
+"launch" for custom agents, and "max_concurrent" and "overflow" for agents with a capacity limit,
 plus "skill_hint": {"name", "confidence"} naming an installed skill the sub-agent could load, or null.
 
 Jev only judges the task. Code owns the policy: coverage threshold, floors, retries, model table.
@@ -21,6 +22,7 @@ Stdlib only, so it runs the same under Claude Code, Codex, or any other agent.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -31,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +56,10 @@ def load_setting(name: str) -> str | None:
     return None
 
 
-AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "fallback"}
+AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "fallback", "custom", "second_opinion"}
+AGENT_SPEC_KEYS = {"agent", "model", "effort"}
+BUILTIN_AGENTS = ("claude", "codex", "antigravity")
+CUSTOM_AGENT_KEYS = {"launch", "model", "health_url", "max_concurrent", "overflow", "when_down"}
 
 
 def merge_agents(base: dict, new: dict) -> None:
@@ -61,30 +67,108 @@ def merge_agents(base: dict, new: dict) -> None:
     for key, value in new.items():
         if key == "tiers" and isinstance(value, dict) and isinstance(base.get(key), dict):
             base[key].update(value)
-        elif key in ("read_only", "claude_only") and isinstance(value, dict) and isinstance(base.get(key), dict):
+        elif (key in ("read_only", "claude_only") and isinstance(value, dict) and isinstance(base.get(key), dict)
+              and (key == "claude_only" or not AGENT_SPEC_KEYS.intersection(value.keys() | base[key].keys()))):
             merge_agents(base[key], value)
         else:
             base[key] = value
 
 
-def parse_agent_spec(value, label: str, default_agent: str, warnings: list[str]) -> dict | None:
+def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
+    if not isinstance(raw, dict):
+        warnings.append("agents.custom must be an object")
+        return {}
+    custom = {}
+    for name, value in raw.items():
+        label = f"agents.custom.{name}"
+        if not name.strip() or name in BUILTIN_AGENTS:
+            warnings.append(f"{label}: reserved or empty agent name")
+            continue
+        command = value.get("launch") if isinstance(value, dict) else None
+        if not isinstance(command, str) or not command.strip() or "\0" in command:
+            warnings.append(f"{label}: launch must be a non-empty command")
+            continue
+        spec = custom[name] = {"launch": command}
+        for key in value.keys() - CUSTOM_AGENT_KEYS:
+            warnings.append(f"{label}: unknown key {key}")
+        for key in ("model", "health_url"):
+            if key not in value:
+                continue
+            field = value[key]
+            valid = isinstance(field, str) and bool(field.strip())
+            if valid and key == "health_url":
+                try:
+                    url = urllib.parse.urlsplit(field)
+                    valid = (url.scheme in ("http", "https") and bool(url.hostname)
+                             and url.username is None and not any(ch.isspace() for ch in field)
+                             and (url.port is None or url.port > 0))
+                except ValueError:
+                    valid = False
+            if valid:
+                spec[key] = field
+            else:
+                warnings.append(f"{label}: invalid {key}")
+        if "max_concurrent" in value:
+            cap = value["max_concurrent"]
+            if type(cap) is int and cap > 0:
+                spec["max_concurrent"] = cap
+            else:
+                warnings.append(f"{label}: max_concurrent must be a positive integer")
+
+    names = (*BUILTIN_AGENTS, *custom)
+    for link in ("when_down", "overflow"):
+        for name, spec in custom.items():
+            if link in raw[name]:
+                target = raw[name][link]
+                if target in names:
+                    spec[link] = target
+                else:
+                    warnings.append(f"agents.custom.{name}.{link}: unknown agent {target!r}")
+        visited = set()
+        for name in custom:
+            path = {}
+            while name in custom and name not in visited and name not in path:
+                path[name] = len(path)
+                name = custom[name].get(link, "claude")
+            if name in path:
+                cycle = list(path)[path[name]:]
+                warnings.append(f"agents.custom: {link} cycle ({' -> '.join([*cycle, name])})")
+                for member in cycle:
+                    custom[member].pop(link)
+            visited.update(path)
+    return custom
+
+
+def parse_agent_spec(value, label: str, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict | None:
     """One tier entry ("codex" or {"agent", "model", "effort"}) as {"agent", "model", "effort"}, or None with a warning."""
     spec = {"agent": value} if isinstance(value, str) else value
     if not isinstance(spec, dict):
         warnings.append(f"{label}: must be an agent name or an object")
         return None
     agent = spec.get("agent", default_agent)
-    if agent not in ("claude", "codex"):
-        warnings.append(f"{label}: unknown agent {agent!r} (use claude or codex)")
+    if agent not in names:
+        warnings.append(f"{label}: unknown agent {agent!r} (use {', '.join(names)})")
         return None
-    for key in spec.keys() - {"agent", "model", "effort"}:
+    for key in spec.keys() - AGENT_SPEC_KEYS:
         warnings.append(f"{label}: unknown key {key}")
-    known = CONFIG["agents"]["claude_models"] if agent == "claude" else CONFIG["agents"]["codex_families"]
-    # Claude Code's Agent tool takes only the aliases, so a full claude-... name is not accepted. Codex takes full gpt-... names.
-    prefix = "gpt-" if agent == "codex" else None
     model, effort = spec.get("model"), spec.get("effort")
+    if agent not in BUILTIN_AGENTS:
+        if model is not None and not (isinstance(model, str) and model.strip()):
+            warnings.append(f"{label}: invalid {agent} model {model!r}")
+            return None
+        if effort is not None:
+            warnings.append(f"{label}: {agent} does not accept effort")
+            return None
+        return {"agent": agent, "model": model, "effort": None}
+    known = CONFIG["agents"][{"claude": "claude_models", "codex": "codex_families", "antigravity": "antigravity_models"}[agent]]
+    # Claude Code's Agent tool takes only the aliases, so a full claude-... name is not accepted. Codex takes full gpt-... names,
+    # Antigravity any gemini-... id from `agy models` (the effort is part of the id).
+    prefix = {"codex": "gpt-", "antigravity": "gemini-"}.get(agent)
     if model is not None and not (isinstance(model, str) and (model in known or (prefix and model.startswith(prefix)))):
-        warnings.append(f"{label}: unknown {agent} model {model!r} (use {', '.join(known)}{' or a full name starting gpt-' if prefix else '; full claude-... names are not accepted'})")
+        warnings.append(f"{label}: unknown {agent} model {model!r} (use {', '.join(known)}{f' or a full name starting {prefix}' if prefix else '; full claude-... names are not accepted'})")
+        return None
+    if effort is not None and not CONFIG["agents"]["efforts"][agent]:
+        warnings.append(f"{label}: {agent} does not accept effort; pick the level in the model name")
         return None
     if effort is not None and effort not in CONFIG["agents"]["efforts"][agent]:
         warnings.append(f"{label}: unknown {agent} effort {effort!r} (use {', '.join(CONFIG['agents']['efforts'][agent])})")
@@ -92,7 +176,7 @@ def parse_agent_spec(value, label: str, default_agent: str, warnings: list[str])
     return {"agent": agent, "model": model, "effort": effort}
 
 
-def parse_agent_tiers(raw, label: str, default_agent: str, warnings: list[str]) -> dict[int, dict]:
+def parse_agent_tiers(raw, label: str, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict[int, dict]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -103,32 +187,75 @@ def parse_agent_tiers(raw, label: str, default_agent: str, warnings: list[str]) 
         if not (isinstance(key, str) and key.isdigit() and int(key) < len(CONFIG["tiers"])):
             warnings.append(f"{label}: tier key {key} is not a tier number 0-{len(CONFIG['tiers']) - 1}")
             continue
-        spec = parse_agent_spec(value, f"{label}: tier {key}", default_agent, warnings)
+        spec = parse_agent_spec(value, f"{label}: tier {key}", default_agent, names, warnings)
         if spec:
             tiers[int(key)] = spec
     return tiers
 
 
+def parse_second_opinion(raw: object, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict | None:
+    """Optional post-work read-only review setting: {agent, model?, effort?, when: {min_tier?, min_risky?}}."""
+    if raw is None or raw is False:
+        return None
+    if not isinstance(raw, dict):
+        warnings.append("agents.second_opinion must be an object or false")
+        return None
+    for key in raw.keys() - (AGENT_SPEC_KEYS | {"when"}):
+        warnings.append(f"agents.second_opinion: unknown key {key}")
+    spec = parse_agent_spec({k: v for k, v in raw.items() if k in AGENT_SPEC_KEYS}, "agents.second_opinion", default_agent, names, warnings)
+    if not spec:
+        return None
+    raw_when = raw.get("when")
+    if not isinstance(raw_when, dict):
+        warnings.append("agents.second_opinion.when must be an object with min_tier or min_risky")
+        return None
+    for key in raw_when.keys() - {"min_tier", "min_risky"}:
+        warnings.append(f"agents.second_opinion.when: unknown key {key}")
+    when: dict = {}
+    if "min_tier" in raw_when:
+        floor = raw_when["min_tier"]
+        if type(floor) is int and 0 <= floor < len(CONFIG["tiers"]):
+            when["min_tier"] = floor
+        else:
+            warnings.append(f"agents.second_opinion.when.min_tier must be a tier number 0-{len(CONFIG['tiers']) - 1}")
+    if "min_risky" in raw_when:
+        threshold = raw_when["min_risky"]
+        if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 0.0 <= float(threshold) <= 1.0:
+            when["min_risky"] = float(threshold)
+        else:
+            warnings.append("agents.second_opinion.when.min_risky must be a number from 0 to 1")
+    if not when:
+        warnings.append("agents.second_opinion.when must set min_tier or min_risky")
+        return None
+    return {**spec, "when": when}
+
+
 def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
     """Validate the merged `agents` settings. A bad value is dropped with a warning; no section means unconfigured."""
     agents = {"configured": False, "default": "claude", "tiers": {}, "read_only_tiers": {}, "claude_only_topics": [],
-              "claude_only_kinds": list(CONFIG["agents"]["claude_only_kinds"]), "fallback": True}
+              "claude_only_kinds": list(CONFIG["agents"]["claude_only_kinds"]), "claude_only_min_tier": None,
+              "claude_only_browser": True, "claude_only_agent": None, "fallback": True, "custom": {}, "second_opinion": None}
     if not raw:
         return agents
     agents["configured"] = True
     for key in raw.keys() - AGENT_KEYS:
         warnings.append(f"agents: unknown key {key}")
+    agents["custom"] = parse_custom_agents(raw.get("custom", {}), warnings)
+    names = (*BUILTIN_AGENTS, *agents["custom"])
+    default_agent = "claude"
     if "default" in raw:
-        if raw["default"] in ("claude", "codex"):
-            agents["default"] = raw["default"]
-        else:
-            warnings.append(f"agents.default: unknown agent {raw['default']!r} (use claude or codex)")
-    agents["tiers"] = parse_agent_tiers(raw.get("tiers"), "agents.tiers", agents["default"], warnings)
+        spec = parse_agent_spec(raw["default"], "agents.default", default_agent, names, warnings)
+        if spec:
+            default_agent = spec["agent"]
+            agents["default"] = spec if isinstance(raw["default"], dict) else default_agent
+    agents["tiers"] = parse_agent_tiers(raw.get("tiers"), "agents.tiers", default_agent, names, warnings)
     read_only = raw.get("read_only", {})
-    if isinstance(read_only, dict):
-        agents["read_only_tiers"] = parse_agent_tiers(read_only.get("tiers"), "agents.read_only.tiers", agents["default"], warnings)
+    if isinstance(read_only, dict) and not AGENT_SPEC_KEYS.intersection(read_only):
+        agents["read_only_tiers"] = parse_agent_tiers(read_only.get("tiers"), "agents.read_only.tiers", default_agent, names, warnings)
     else:
-        warnings.append("agents.read_only must be an object")
+        spec = parse_agent_spec(read_only, "agents.read_only", default_agent, names, warnings)
+        if spec:
+            agents["read_only_tiers"] = dict.fromkeys(range(len(CONFIG["tiers"])), spec)
     claude_only = raw.get("claude_only", {})
     if isinstance(claude_only, dict):
         for key, label in (("topics", "claude_only_topics"), ("kinds", "claude_only_kinds")):
@@ -139,6 +266,21 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
                 agents[label] = [item.lower() if key == "kinds" else item for item in value]
             else:
                 warnings.append(f"agents.claude_only.{key} must be a list of names")
+        if "browser" in claude_only:
+            if isinstance(claude_only["browser"], bool):
+                agents["claude_only_browser"] = claude_only["browser"]
+            else:
+                warnings.append("agents.claude_only.browser must be true or false")
+        if "min_tier" in claude_only:
+            floor = claude_only["min_tier"]
+            if type(floor) is int and 0 <= floor < len(CONFIG["tiers"]):
+                agents["claude_only_min_tier"] = floor
+            else:
+                warnings.append(f"agents.claude_only.min_tier must be a tier number 0-{len(CONFIG['tiers']) - 1}")
+        if "agent" in claude_only and claude_only["agent"] is not None:
+            spec = parse_agent_spec(claude_only["agent"], "agents.claude_only.agent", default_agent, names, warnings)
+            if spec:
+                agents["claude_only_agent"] = spec
         for name in agents["claude_only_topics"]:
             if name not in topics:
                 warnings.append(f"agents.claude_only.topics: topic {name} is not active (no weight above 0), so it cannot be checked")
@@ -148,7 +290,11 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
         if isinstance(raw["fallback"], bool):
             agents["fallback"] = raw["fallback"]
         else:
-            warnings.append("agents.fallback must be true or false")
+            spec = parse_agent_spec(raw["fallback"], "agents.fallback", default_agent, names, warnings)
+            if spec:
+                agents["fallback"] = spec
+    if "second_opinion" in raw:
+        agents["second_opinion"] = parse_second_opinion(raw["second_opinion"], default_agent, names, warnings)
     return agents
 
 
@@ -185,6 +331,10 @@ def load_all_settings() -> tuple[int, dict[str, tuple[int, str]], dict, list[str
         elif "topics" in data:
             warnings.append(f"{path}: topics must be an object")
         if isinstance(data.get("agents"), dict):
+            if path != paths[0] and "custom" in data["agents"]:
+                # A checkout can select user-configured agents, but cannot provide shell commands.
+                warnings.append(f"{path}: agents.custom must be defined in user settings")
+                data["agents"].pop("custom")
             merge_agents(raw_agents, data["agents"])
         elif "agents" in data:
             warnings.append(f"{path}: agents must be an object")
@@ -500,58 +650,167 @@ def tier_input(task: dict, name: str) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_TIER else None
 
 
+@lru_cache(maxsize=None)
+def backend_is_up(health_url: str) -> bool:
+    """Check for any HTTP response, once per URL in this process."""
+    url = urllib.parse.urlsplit(health_url)
+    connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    port = url.port or connection_type.default_port
+    connection = connection_type(url.hostname, port, timeout=1.5)
+    try:
+        target = url.path or "/"
+        if url.query:
+            target += "?" + url.query
+        connection.request("GET", target)
+        with connection.getresponse():
+            return True  # An HTTP error such as 401 still proves the backend is listening.
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def claude_only_kind(task: dict) -> str | None:
+    """The claude_only kind the task is, or None. A kind matches when any word of it is a listed kind:
+    "Review ", "code-review" and "review" all count."""
+    words = set(re.findall(r"[a-z0-9]+", str(task.get("kind") or "").lower()))
+    return next((name for name in AGENTS["claude_only_kinds"] if name in words), None)
+
+
 def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -> dict:
     """Which agent runs a task of this tier, with model and effort, and the other agent to use if its quota runs out.
 
-    The tier is already final; this only maps it to an agent. Without an `agents` section the answer is Claude
-    with the tier's model and no alternate, as before. Exceptions (task input `agent`, `kind`, topics) win over tiers.
+    The tier is already final. An explicit agent, kind or topic can override the tier setting.
+    Without agent settings or an explicit request, use the tier's Claude model with no alternate.
     """
     row = TIERS[tier]
     defaults = {
         "claude": {"agent": "claude", "model": row["claude"]["model"], "effort": None},
         "codex": {"agent": "codex", "model": latest_codex_model(row["codex"]["family"]), "effort": row["codex"]["reasoning_effort"]},
+        "antigravity": {"agent": "antigravity", "model": row["antigravity"]["model"], "effort": None},
     }
-    if not AGENTS["configured"]:
-        return {**defaults["claude"], "alternate": None, "why": None, "warning": None}
+    custom = AGENTS["custom"]
+    agent_names = (*BUILTIN_AGENTS, *custom)
+    forced = task.get("agent")
+    if not AGENTS["configured"] and forced not in agent_names:
+        return {**defaults["claude"], "alternate": None, "why": None, "warning": None, "notes": []}
+
+    health_notes: list[str] = []
+
+    def first_up(name: str, label: str = "agent") -> str:
+        """Follow when_down from `name` while its health check fails; built-in agents count as up."""
+        if os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1":
+            while (health_url := custom.get(name, {}).get("health_url")) and not backend_is_up(health_url):
+                next_name = custom[name].get("when_down", "claude")
+                health_notes.append(f"{label} {name} down: trying {next_name}")
+                name = next_name
+        return name
 
     def launch(spec: dict) -> dict:
-        out = dict(defaults[spec["agent"]])
+        name = spec["agent"]
         model = spec.get("model")
+        if name in custom:
+            capped = []
+            while name in custom:
+                backend = custom[name]
+                out = {"agent": name, "model": model or backend.get("model"), "launch": backend["launch"]}
+                if "max_concurrent" not in backend:
+                    break
+                capped.append({**out, "max_concurrent": backend["max_concurrent"]})
+                name, model = first_up(backend.get("overflow", "claude"), "overflow agent"), None
+            else:
+                out = defaults[name]
+            for entry in reversed(capped):
+                out = {**entry, "overflow": out}
+            return out
+        out = dict(defaults[name])
         if model:
-            out["model"] = latest_codex_model(model) if spec["agent"] == "codex" and not model.startswith("gpt-") else model
+            out["model"] = latest_codex_model(model) if name == "codex" and not model.startswith("gpt-") else model
         out["effort"] = spec.get("effort") or out["effort"]
         return out
 
     tiers = {**AGENTS["tiers"], **(AGENTS["read_only_tiers"] if task.get("read_only") is True else {})}
-    spec = tiers.get(tier, {"agent": AGENTS["default"]})
-    chosen, why = launch(spec), f"tier {tier} setting"
-    forced = task.get("agent")
+    default = AGENTS["default"]
+    spec = tiers.get(tier, {"agent": default} if isinstance(default, str) else default)
+    why = f"tier {tier} setting"
     warn = ""
-    if forced is not None and forced not in ("claude", "codex"):
-        warn = f"warning: task agent {forced!r} ignored (use claude or codex)"
-    # A kind matches when any word of it is a listed kind: "Review ", "code-review" and "review" all count.
-    words = set(re.findall(r"[a-z0-9]+", str(task.get("kind") or "").lower()))
-    kind = next((name for name in AGENTS["claude_only_kinds"] if name in words), None)
+    if forced is not None and forced not in agent_names:
+        warn = f"warning: task agent {forced!r} ignored (use {', '.join(agent_names)})"
+    kind = claude_only_kind(task)
     names = AGENTS["claude_only_topics"]
     # A topic whose score is missing (Jev down, or no answer for that question) is unknown, and unknown stays on Claude.
     unknown = [name for name in names if name not in (topic_scores or {})]
     matched = [name for name in names if (topic_scores or {}).get(name, 0) >= POLICY["topic_threshold"]]
+    only_spec = AGENTS["claude_only_agent"]
+    only_agent = only_spec["agent"] if only_spec else "claude"
     exception = None
-    if kind:
-        exception = f"kind {kind} stays on claude"
+    if AGENTS["claude_only_browser"] and task.get("browser") is True:
+        # Browser work (Aside, real clicks, reading screenshots) needs Claude; local models get stuck on it.
+        exception = f"browser verification stays on {only_agent}"
+    elif kind:
+        exception = f"kind {kind} stays on {only_agent}"
     elif matched:
-        exception = f"topic {matched[0]} {topic_scores[matched[0]]} stays on claude"
+        exception = f"topic {matched[0]} {topic_scores[matched[0]]} stays on {only_agent}"
     elif unknown:
-        exception = f"topic {unknown[0]} unknown (no Jev answer): stays on claude"
+        exception = f"topic {unknown[0]} unknown (no Jev answer): stays on {only_agent}"
     pinned = False
-    if forced in ("claude", "codex"):
-        chosen, why, pinned = launch(spec if spec["agent"] == forced else {"agent": forced}), f"asked for {forced}: {task.get('agent_reason') or 'no reason given'}", True
-        if forced == "codex" and exception:
-            warn = f"warning: task asked for codex, overriding claude_only ({exception.replace(' stays on claude', '')})"
+    if forced in agent_names:
+        spec = spec if spec["agent"] == forced else {"agent": forced}
+        why, pinned = f"asked for {forced}: {task.get('agent_reason') or 'no reason given'}", True
+        if forced != only_agent and exception:
+            warn = f"warning: task asked for {forced}, overriding claude_only ({exception.replace(f' stays on {only_agent}', '')})"
     elif exception:
-        chosen, why, pinned = (chosen if chosen["agent"] == "claude" else defaults["claude"]), exception, True
-    other = defaults["claude" if chosen["agent"] == "codex" else "codex"]
-    return {**chosen, "alternate": None if pinned or not AGENTS["fallback"] else other, "why": why, "warning": warn or None}
+        spec = only_spec if only_spec else (spec if spec["agent"] == "claude" else {"agent": "claude"})
+        why, pinned = exception, True
+
+    name = first_up(spec["agent"])
+    if name != spec["agent"]:
+        spec = {"agent": name}
+    notes = list(health_notes)
+    chosen = launch(spec)
+
+    alternate = None
+    fallback = AGENTS["fallback"]
+    if not pinned and fallback:
+        alternate = defaults["codex" if name == "claude" else "claude"]
+        # A built-in fallback applies to every agent. A custom one only to built-in agents with no health fallback,
+        # because the custom fallback agent may be the one that is down.
+        if isinstance(fallback, dict) and (fallback["agent"] in BUILTIN_AGENTS or (name not in custom and not notes)):
+            target = fallback["agent"]
+            if target != name and not (name == "claude" and "max_concurrent" in custom.get(target, {})):
+                alternate = launch(fallback)
+    return {"effort": None, **chosen, "alternate": alternate, "why": why, "warning": warn or None, "notes": health_notes}
+
+
+def choose_second_opinion(task: dict, tier: int, risky: float | None) -> dict | None:
+    """Read-only second opinion due after the work is done, or None when off or not triggered."""
+    so = AGENTS["second_opinion"]
+    if not so or claude_only_kind(task):
+        return None
+    when = so["when"]
+    triggers = []
+    if "min_tier" in when and tier >= when["min_tier"]:
+        triggers.append(f"tier {tier}")
+    if "min_risky" in when and risky is not None and risky >= when["min_risky"]:
+        triggers.append(f"risky {risky}")
+    if not triggers:
+        return None
+    name, model, effort = so["agent"], so.get("model"), so.get("effort")
+    if name in AGENTS["custom"]:
+        backend = AGENTS["custom"][name]
+        out = {"agent": name, "model": model or backend.get("model"), "effort": None, "launch": backend["launch"]}
+    else:
+        row = TIERS[tier]
+        defaults = {
+            "claude": {"agent": "claude", "model": row["claude"]["model"], "effort": None},
+            "codex": {"agent": "codex", "model": latest_codex_model(row["codex"]["family"]), "effort": row["codex"]["reasoning_effort"]},
+            "antigravity": {"agent": "antigravity", "model": row["antigravity"]["model"], "effort": None},
+        }
+        out = dict(defaults[name])
+        if model:
+            out["model"] = latest_codex_model(model) if name == "codex" and not model.startswith("gpt-") else model
+        out["effort"] = effort or out["effort"]
+    return {**out, "read_only": True, "reason": ", ".join(triggers)}
 
 
 def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict | None = None, notices: list[str] | None = None) -> dict:
@@ -612,6 +871,11 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
             tier = topic_floor
             reasons.append(f"topic {topic} {topic_scores[topic]} (weight {topic_weight}): raised to tier {tier}")
 
+    kinds_floor = AGENTS["claude_only_min_tier"]
+    if kinds_floor and tier < kinds_floor and (kind := claude_only_kind(task)):
+        tier = kinds_floor
+        reasons.append(f"kind {kind}: claude_only min_tier {kinds_floor}")
+
     min_tier = task.get("min_tier")
     if isinstance(min_tier, int) and min_tier > tier:
         tier = min_tier
@@ -653,10 +917,14 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
 
     row = TIERS[tier]
     agent = choose_agent(task, tier, topic_scores)
+    reasons.extend(agent["notes"])
     if agent["why"]:
         reasons.append(f"agent {agent['agent']} ({agent['model']}): {agent['why']}")
     if agent["warning"]:
         reasons.append(agent["warning"])
+    second_opinion = choose_second_opinion(task, tier, risky)
+    if second_opinion:
+        reasons.append(f"second_opinion {second_opinion['agent']} ({second_opinion['model']}): {second_opinion['reason']}")
     return {
         "id": tid,
         "tier": tier,
@@ -667,6 +935,8 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
         "model": agent["model"],
         "effort": agent["effort"],
         "alternate": agent["alternate"],
+        **{key: agent[key] for key in ("launch", "max_concurrent", "overflow") if key in agent},
+        **({"second_opinion": second_opinion} if second_opinion else {}),
         "risky": risky,
         "unclear": unclear,
         "clarify_first": unclear is not None and unclear >= POLICY["unclear_threshold"],
@@ -687,23 +957,25 @@ def agents_summary() -> dict | None:
         "default": AGENTS["default"],
         "tiers": named(AGENTS["tiers"]),
         "read_only_tiers": named(AGENTS["read_only_tiers"]),
-        "claude_only": {"topics": AGENTS["claude_only_topics"], "kinds": AGENTS["claude_only_kinds"]},
+        "claude_only": {"topics": AGENTS["claude_only_topics"], "kinds": AGENTS["claude_only_kinds"],
+                        "browser": AGENTS["claude_only_browser"],
+                        **({"min_tier": AGENTS["claude_only_min_tier"]} if AGENTS["claude_only_min_tier"] is not None else {}),
+                        **({"agent": AGENTS["claude_only_agent"]} if AGENTS["claude_only_agent"] is not None else {})},
         "fallback": AGENTS["fallback"],
+        **({"second_opinion": AGENTS["second_opinion"]} if AGENTS["second_opinion"] else {}),
     }
 
 
-def main() -> int:
-    raw = sys.stdin.read()
+def log_entry(entry: dict) -> None:
     try:
-        payload = json.loads(raw)
-        tasks = payload["tasks"]
-        assert isinstance(tasks, list) and tasks, "tasks must be a non-empty list"
-        for task in tasks:
-            assert task.get("id") and task.get("brief"), "each task needs id and brief"
-    except (ValueError, KeyError, AssertionError) as error:
-        print(json.dumps({"error": f"bad input: {error}"}))
-        return 2
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
+
+def _route_tasks(tasks: list[dict]) -> tuple[dict, bool]:
     started = time.monotonic()
     answers = error = model = None
     notices: list[str] = []
@@ -765,6 +1037,7 @@ def main() -> int:
         hint_wait_until = min(skill_deadline, time.monotonic() + SKILL_HINT_GRACE_SECONDS)
         wait(list(hint_futures.values()), timeout=max(0.0, hint_wait_until - time.monotonic()))
     skill_hints = {tid: future.result() if future.done() and not future.exception() else None for tid, future in hint_futures.items()}
+    pending_hints = any(not future.done() for future in hint_futures.values())
     pool.shutdown(wait=False)
     decisions = [decide(task, answers, error, skill_hints.get(task["id"]), notices) for task in tasks]
     task_warnings = [f"task {d['id']}: {line[len('warning: '):]}" for d in decisions for line in d["reasons"] if line.startswith("warning: ")]
@@ -772,15 +1045,32 @@ def main() -> int:
 
     settings = {"quality": QUALITY, "topics": {name: weight for name, (weight, _) in TOPICS.items()}, "agents": agents_summary(), "warnings": SETTINGS_WARNINGS + task_warnings}
     output = {"source": "jev" if answers else "fallback", "provider": PROVIDER_NAME, "jev_model": model, "ms": elapsed_ms, "settings": settings, "decisions": decisions}
+    log_entry({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cwd": os.getcwd(), "tasks": tasks, **output})
+    return output, pending_hints
+
+
+def route_tasks(tasks: list[dict]) -> dict:
+    """Route a wave of tasks through Jev and log the decisions."""
+    output, _ = _route_tasks(tasks)
+    return output
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw)
+        tasks = payload["tasks"]
+        assert isinstance(tasks, list) and tasks, "tasks must be a non-empty list"
+        for task in tasks:
+            assert task.get("id") and task.get("brief"), "each task needs id and brief"
+    except (ValueError, KeyError, AssertionError) as error:
+        print(json.dumps({"error": f"bad input: {error}"}))
+        return 2
+
+    output, pending_hints = _route_tasks(tasks)
     print(json.dumps(output, ensure_ascii=False, indent=2))
 
-    try:
-        LOG.parent.mkdir(parents=True, exist_ok=True)
-        with LOG.open("a", encoding="utf-8") as log:
-            log.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cwd": os.getcwd(), "tasks": tasks, **output}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-    if any(not future.done() for future in hint_futures.values()):
+    if pending_hints:
         # A late skill-hint request must not hold the process open (Python joins pool threads at exit).
         sys.stdout.flush()
         os._exit(0)

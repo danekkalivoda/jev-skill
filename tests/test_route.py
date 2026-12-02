@@ -203,6 +203,17 @@ class AgentSettings(unittest.TestCase):
         self.assertEqual(agents["default"], "codex")
         self.assertEqual(agents["read_only_tiers"][2]["agent"], "claude")
 
+    def test_claude_only_browser_switch(self):
+        _, _, agents, warnings = load_settings({"agents": {}})
+        self.assertTrue(agents["claude_only_browser"])  # on by default
+        self.assertEqual(warnings, [])
+        _, _, agents, warnings = load_settings({"agents": {"claude_only": {"browser": False}}})
+        self.assertFalse(agents["claude_only_browser"])
+        self.assertEqual(warnings, [])
+        _, _, agents, warnings = load_settings({"agents": {"claude_only": {"browser": "yes"}}})
+        self.assertTrue(agents["claude_only_browser"])
+        self.assertIn("browser must be true or false", "\n".join(warnings))
+
     def test_invalid_values_warn_and_are_skipped(self):
         bad = {"agents": {
             "default": "gemini",
@@ -341,6 +352,25 @@ class AgentChoice(unittest.TestCase):
         self.assertEqual(self.decide(DAN, {"kind": "implementation"})["agent"], "codex")
         self.assertEqual(self.decide(DAN, {"kind": "preview"})["agent"], "codex")
 
+    def test_browser_task_stays_on_claude(self):
+        studio = {"agents": {"custom": {"studio": {"launch": "claude-studio qwen-flash", "model": "qwen-flash"}},
+                             "tiers": {"0": "studio", "1": "studio", "2": "antigravity", "3": "claude"}}}
+        for probabilities, tier in ((MECHANICAL, 0), (STANDARD, 1)):
+            decision = self.decide(studio, {"browser": True}, probabilities=probabilities)
+            self.assertEqual((decision["tier"], decision["agent"], decision["alternate"]), (tier, "claude", None))
+            self.assertTrue(any("browser" in line for line in decision["reasons"] if line.startswith("agent ")))
+        self.assertEqual(self.decide(studio, probabilities=STANDARD)["agent"], "studio")  # same task without the flag
+
+    def test_browser_exception_can_be_turned_off(self):
+        settings = {"agents": {"custom": {"studio": {"launch": "claude-studio qwen-flash"}},
+                               "tiers": {"1": "studio"}, "claude_only": {"browser": False}}}
+        self.assertEqual(self.decide(settings, {"browser": True})["agent"], "studio")
+
+    def test_browser_plus_review_kind_stays_on_claude(self):
+        settings = {"agents": {"custom": {"studio": {"launch": "claude-studio qwen-flash"}}, "tiers": {"1": "studio"}}}
+        decision = self.decide(settings, {"browser": True, "kind": "review"})
+        self.assertEqual((decision["agent"], decision["alternate"]), ("claude", None))
+
     def test_task_agent_warnings(self):
         decision = self.decide(DAN, {"agent": "gpt"})
         self.assertEqual(decision["agent"], "codex")
@@ -362,6 +392,414 @@ class AgentChoice(unittest.TestCase):
     def test_default_codex_for_every_tier(self):
         decision = self.decide({"agents": {"default": "codex"}}, probabilities=FRONTIER)
         self.assertEqual((decision["tier"], decision["agent"], decision["model"], decision["effort"]), (3, "codex", "gpt-6-astra", "xhigh"))
+
+    def test_legacy_agent_settings_keep_exact_decisions(self):
+        for agent, model, effort, alternate in (
+            ("claude", "sonnet", None, {"agent": "codex", "model": "gpt-6-sol", "effort": "medium"}),
+            ("codex", "gpt-6-sol", "medium", {"agent": "claude", "model": "sonnet", "effort": None}),
+        ):
+            with self.subTest(agent=agent), with_agents({"agents": {"default": agent}}):
+                self.assertEqual(route.decide({"id": "t"}, answers(STANDARD), None), {
+                    "id": "t", "tier": 1, "label": "standard", "claude": {"model": "sonnet"},
+                    "codex": {"model": "gpt-6-sol", "reasoning_effort": "medium"},
+                    "agent": agent, "model": model, "effort": effort, "alternate": alternate,
+                    "risky": 0.1, "unclear": 0.1, "clarify_first": False, "escalate_to_user": False,
+                    "reasons": ["jev tier 1 (score 1.0, confidence 0.8)", f"agent {agent} ({model}): tier 1 setting"],
+                    "probabilities": {"0": 0.1, "1": 0.75, "2": 0.15, "3": 0.0},
+                    "topics": None, "skill_hint": None,
+                })
+
+    def test_antigravity_per_tier_and_model_override(self):
+        settings = {"agents": {"tiers": {"0": "antigravity", "1": {"agent": "antigravity", "model": "gemini-4-carbon-high"}},
+                               "default": "antigravity"}}
+        self.assertEqual(load_settings(settings)[3], [])
+        for probabilities, tier, model in ((MECHANICAL, 0, "gemini-4-neon-low"), (STANDARD, 1, "gemini-4-carbon-high"),
+                                           (FRONTIER, 3, "gemini-4-neon-xhigh")):
+            decision = self.decide(settings, probabilities=probabilities)
+            self.assertEqual((decision["tier"], decision["agent"], decision["model"], decision["effort"]),
+                             (tier, "antigravity", model, None))
+            self.assertEqual(decision["alternate"]["agent"], "claude")
+
+    def test_antigravity_as_claude_quota_alternate(self):
+        settings = {"agents": {"tiers": {"2": "claude"}, "fallback": "antigravity"}}
+        self.assertEqual(load_settings(settings)[3], [])
+        decision = self.decide(settings, probabilities=HARD, risky=0.5)
+        self.assertEqual((decision["tier"], decision["agent"]), (2, "claude"))
+        self.assertEqual(decision["alternate"], {"agent": "antigravity", "model": "gemini-4-neon-high", "effort": None})
+        self.assertIsNone(self.decide(settings, {"kind": "review"}, probabilities=HARD, risky=0.5)["alternate"])
+
+    def test_antigravity_bad_values_warn(self):
+        bad = {"agents": {"tiers": {"0": {"agent": "antigravity", "effort": "high"},
+                                    "1": {"agent": "antigravity", "model": "gpt-6-sol"}}}}
+        _, _, agents, warnings = load_settings(bad)
+        self.assertEqual(agents["tiers"], {})
+        self.assertIn("does not accept effort", warnings[0])
+        self.assertIn("starting gemini-", warnings[1])
+
+    def test_claude_only_agent_spec_routes_exceptions_and_preserves_default(self):
+        agy_high = {"agent": "antigravity", "model": "gemini-4-neon-high"}
+        settings = {
+            "topics": {"security": 2},
+            "agents": {
+                "default": "antigravity",
+                "tiers": {"1": {"agent": "antigravity", "model": "gemini-4-neon-medium"}},
+                "claude_only": {
+                    "topics": ["security"],
+                    "kinds": ["review", "check", "critic", "advisor"],
+                    "browser": True,
+                    "agent": agy_high,
+                },
+                "fallback": False,
+            },
+        }
+        self.assertEqual(load_settings(settings)[3], [])
+        with with_agents(settings):
+            self.assertEqual(route.agents_summary()["claude_only"]["agent"], {**agy_high, "effort": None})
+            for task, extra in (
+                ({"id": "t", "browser": True}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t", "kind": "review"}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t", "kind": "critic"}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t"}, {"topic:security:t": {"noul": 0.8}}),
+                ({"id": "t"}, None),  # unknown security topic (no Jev answer)
+            ):
+                ans = None if extra is None else {**answers(STANDARD), **extra}
+                decision = route.decide(task, ans, "down" if ans is None else None)
+                self.assertEqual((decision["agent"], decision["model"], decision["alternate"]),
+                                 ("antigravity", "gemini-4-neon-high", None))
+            forced = route.decide({"id": "t", "kind": "review", "agent": "codex"},
+                                  {**answers(STANDARD), "topic:security:t": {"noul": 0.1}}, None)
+            self.assertEqual(forced["agent"], "codex")
+            self.assertTrue(any("overriding claude_only" in line for line in forced["reasons"]))
+        # Default when claude_only.agent is absent stays plain claude and omits agent from summary.
+        default_settings = {"agents": {"tiers": {"1": "antigravity"}, "claude_only": {"kinds": ["review"]}}}
+        with with_agents(default_settings):
+            self.assertNotIn("agent", route.agents_summary()["claude_only"])
+            review = route.decide({"id": "t", "kind": "review"}, answers(STANDARD), None)
+            self.assertEqual((review["agent"], review["model"], review["alternate"]), ("claude", "sonnet", None))
+        # Invalid claude_only.agent warns and falls back to plain claude.
+        _, _, agents, warnings = load_settings({"agents": {"claude_only": {"agent": {"agent": "antigravity", "model": "bad"}}}})
+        self.assertIsNone(agents["claude_only_agent"])
+        self.assertTrue(any("agents.claude_only.agent" in w for w in warnings))
+
+    def test_single_subscription_configs_never_require_other_agents(self):
+        # Claude-only: plain claude everywhere, no alternate.
+        claude_only = {"agents": {"default": "claude", "fallback": False}}
+        self.assertEqual(load_settings(claude_only)[3], [])
+        for task in ({"id": "t"}, {"id": "t", "kind": "review"}, {"id": "t", "browser": True}):
+            d = self.decide(claude_only, task, probabilities=STANDARD)
+            self.assertEqual((d["agent"], d["model"], d["alternate"]), ("claude", "sonnet", None))
+
+        # Codex-only: codex for normal work, reviews, browser and security; never routes to claude.
+        codex_only = {"topics": {"security": 2}, "agents": {
+            "default": "codex", "claude_only": {"topics": ["security"], "agent": "codex"}, "fallback": False,
+        }}
+        self.assertEqual(load_settings(codex_only)[3], [])
+        with with_agents(codex_only):
+            for task, extra in (
+                ({"id": "t"}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t", "kind": "review"}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t", "browser": True}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t"}, {"topic:security:t": {"noul": 0.9}}),
+            ):
+                d = route.decide(task, {**answers(STANDARD), **extra}, None)
+                self.assertEqual((d["agent"], d["alternate"]), ("codex", None))
+
+        # Antigravity-only: gemini-* on normal tiers and claude_only exceptions; never routes to claude.
+        agy_high = {"agent": "antigravity", "model": "gemini-4-neon-high"}
+        agy_only = {"topics": {"security": 2}, "agents": {
+            "default": "antigravity",
+            "claude_only": {"topics": ["security"], "agent": agy_high},
+            "fallback": False,
+        }}
+        self.assertEqual(load_settings(agy_only)[3], [])
+        with with_agents(agy_only):
+            normal = route.decide({"id": "t"}, {**answers(STANDARD), "topic:security:t": {"noul": 0.1}}, None)
+            self.assertEqual((normal["agent"], normal["model"], normal["alternate"]),
+                             ("antigravity", "gemini-4-neon-medium", None))
+            for task, extra in (
+                ({"id": "t", "kind": "review"}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t", "browser": True}, {"topic:security:t": {"noul": 0.1}}),
+                ({"id": "t"}, {"topic:security:t": {"noul": 0.9}}),
+            ):
+                d = route.decide(task, {**answers(STANDARD), **extra}, None)
+                self.assertEqual((d["agent"], d["model"], d["alternate"]),
+                                 ("antigravity", "gemini-4-neon-high", None))
+
+
+class BackendRouting(unittest.TestCase):
+    local_url = "https://worker.example.test/v1/models?check=1"
+    proxy_url = "http://127.0.0.1:9001/v1/models"
+    custom = {
+        "local": {"launch": "local-worker --model local-small", "model": "local-small", "health_url": local_url,
+                  "max_concurrent": 2, "when_down": "proxy", "overflow": "proxy"},
+        "proxy": {"launch": "proxy-worker", "model": "cloud-small", "health_url": proxy_url},
+    }
+    settings = {"agents": {"custom": custom, "tiers": {"0": "local", "1": "local"}}}
+
+    def test_settings_and_launch_specs(self):
+        settings = {"agents": {
+            "custom": self.custom,
+            "default": {"agent": "proxy", "model": "cloud:flash"},
+            "tiers": {"0": "local"},
+            "read_only": {"agent": "proxy"},
+        }}
+        _, _, _, warnings = load_settings(settings)
+        self.assertEqual(warnings, [])
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "1"}), \
+                mock.patch.object(route, "backend_is_up") as probe:
+            local = route.decide({"id": "t"}, answers(MECHANICAL), None)
+            proxy = route.decide({"id": "t"}, answers(STANDARD), None)
+            read_only = route.decide({"id": "t", "read_only": True}, answers(MECHANICAL), None)
+        self.assertEqual((local["agent"], local["model"], local["launch"], local["max_concurrent"]),
+                         ("local", "local-small", "local-worker --model local-small", 2))
+        self.assertEqual(local["overflow"], {"agent": "proxy", "model": "cloud-small", "launch": "proxy-worker"})
+        self.assertEqual(local["alternate"], {"agent": "claude", "model": "haiku", "effort": None})
+        self.assertEqual((proxy["agent"], proxy["model"], proxy["launch"]), ("proxy", "cloud:flash", "proxy-worker"))
+        self.assertEqual(proxy["alternate"], {"agent": "claude", "model": "sonnet", "effort": None})
+        self.assertNotIn("overflow", proxy)
+        self.assertEqual(read_only["model"], "cloud-small")
+        probe.assert_not_called()
+
+    def test_health_fallback_keeps_tier_and_uses_default_claude(self):
+        self.addCleanup(route.backend_is_up.cache_clear)
+        for proxy_error, expected, notes in (
+            (None, "proxy", ["agent local down: trying proxy"]),
+            (TimeoutError(), "claude", ["agent local down: trying proxy", "agent proxy down: trying claude"]),
+        ):
+            route.backend_is_up.cache_clear()
+            with self.subTest(expected=expected), with_agents(self.settings), \
+                    mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                    mock.patch.object(route.http.client, "HTTPSConnection") as https, \
+                    mock.patch.object(route.http.client, "HTTPConnection") as http:
+                https.return_value.request.side_effect = ConnectionRefusedError()
+                http.return_value.getresponse.side_effect = proxy_error
+                for _ in range(2):
+                    decision = route.decide({"id": "t"}, answers(STANDARD), None)
+                    self.assertEqual((decision["tier"], decision["agent"]), (1, expected))
+                    self.assertEqual([line for line in decision["reasons"] if " down:" in line], notes)
+                    self.assertEqual(decision["model"], "sonnet" if expected == "claude" else "cloud-small")
+                https.assert_called_once()
+                http.assert_called_once_with("127.0.0.1", 9001, timeout=1.5)
+
+    def test_health_accepts_401_and_checks_each_agent_once(self):
+        route.backend_is_up.cache_clear()
+        self.addCleanup(route.backend_is_up.cache_clear)
+        with with_agents(self.settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(route.http.client, "HTTPSConnection") as https, \
+                mock.patch.object(route.http.client, "HTTPConnection") as http:
+            https.return_value.getresponse.return_value.status = 401
+            for probabilities in (MECHANICAL, STANDARD):
+                self.assertEqual(route.decide({"id": "t"}, answers(probabilities), None)["agent"], "local")
+            https.assert_called_once()
+            https.return_value.request.assert_called_once_with("GET", "/v1/models?check=1")
+            http.assert_called_once_with("127.0.0.1", 9001, timeout=1.5)  # the overflow agent, cached after the first decision
+
+    def test_claude_only_rules_and_explicit_requests(self):
+        settings = {"topics": {"security": 1}, "agents": {
+            "custom": self.custom, "default": "local", "claude_only": {"topics": ["security"]},
+        }}
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(route, "backend_is_up", return_value=True) as probe:
+            for kind in ("code-review", "check", "critic", "advisor", None):
+                decision = route.decide({"id": "t", "kind": kind}, answers(STANDARD), None)
+                self.assertEqual((decision["agent"], decision["alternate"]), ("claude", None))
+            probe.assert_not_called()
+            decision = route.decide({"id": "t", "agent": "proxy", "kind": "review"}, answers(STANDARD), None)
+            self.assertEqual((decision["agent"], decision["alternate"]), ("proxy", None))
+            self.assertTrue(any("overriding claude_only" in line for line in decision["reasons"]))
+            probe.assert_called_once_with(self.proxy_url)
+
+    def test_quota_alternates_accept_custom_specs_and_skip_capped_agents_for_claude(self):
+        for fallback, expected in (("local", "codex"), ({"agent": "proxy", "model": "cloud:flash"}, "proxy")):
+            settings = {"agents": {"custom": self.custom, "fallback": fallback}}
+            self.assertEqual(load_settings(settings)[3], [])
+            with with_agents(settings), mock.patch.object(route, "backend_is_up") as probe:
+                decision = route.decide({"id": "t"}, answers(STANDARD), None)
+                self.assertEqual(decision["alternate"]["agent"], expected)
+                if expected == "proxy":
+                    self.assertEqual(decision["alternate"]["launch"], "proxy-worker")
+                probe.assert_not_called()
+
+    def test_builtin_fallback_survives_health_fallback(self):
+        settings = {"agents": {**self.settings["agents"], "fallback": "antigravity"}}
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(route, "backend_is_up", return_value=False):
+            decision = route.decide({"id": "t"}, answers(STANDARD), None)
+        self.assertEqual(decision["agent"], "claude")
+        self.assertEqual(decision["alternate"], {"agent": "antigravity", "model": "gemini-4-neon-medium", "effort": None})
+
+    def test_neon_middle_routing(self):
+        custom = {"studio": {"launch": "studio-worker", "health_url": self.local_url, "max_concurrent": 2,
+                             "overflow": "ollama", "when_down": "ollama"},
+                  "ollama": {"launch": "ollama-worker", "health_url": self.proxy_url, "when_down": "antigravity"}}
+        settings = {"agents": {"custom": custom, "fallback": "antigravity",
+                               "tiers": {"0": "studio", "1": "studio", "2": "antigravity", "3": "claude"}}}
+        self.assertEqual(load_settings(settings)[3], [])
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(route, "backend_is_up", return_value=False):
+            down = route.decide({"id": "t"}, answers(STANDARD), None)
+        self.assertEqual((down["agent"], down["model"]), ("antigravity", "gemini-4-neon-medium"))
+        self.assertEqual(down["alternate"]["agent"], "claude")
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "1"}):
+            hard = route.decide({"id": "t"}, answers(HARD, risky=0.5), None)
+            frontier = route.decide({"id": "t"}, answers(FRONTIER), None)
+            review = route.decide({"id": "t", "kind": "review"}, answers(HARD, risky=0.5), None)
+        self.assertEqual((hard["agent"], hard["model"], hard["alternate"]),
+                         ("antigravity", "gemini-4-neon-high", {"agent": "claude", "model": "opus", "effort": None}))
+        self.assertEqual((frontier["agent"], frontier["model"], frontier["alternate"]["model"]), ("claude", "fable", "gemini-4-neon-xhigh"))
+        self.assertEqual((review["agent"], review["model"], review["alternate"]), ("claude", "opus", None))
+
+    def test_overflow_is_health_checked_and_custom_agents_take_builtin_fallback(self):
+        custom = {"studio": {"launch": "studio-worker", "health_url": self.local_url, "max_concurrent": 2,
+                             "overflow": "ollama", "when_down": "ollama"},
+                  "ollama": {"launch": "ollama-worker", "health_url": self.proxy_url, "when_down": "antigravity"}}
+        settings = {"agents": {"custom": custom, "fallback": "antigravity", "tiers": {"0": "studio", "1": "studio"}}}
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(route, "backend_is_up", side_effect=lambda url: url == self.local_url):
+            decision = route.decide({"id": "t"}, answers(MECHANICAL), None)
+        self.assertEqual((decision["agent"], decision["max_concurrent"]), ("studio", 2))
+        self.assertEqual(decision["overflow"], {"agent": "antigravity", "model": "gemini-4-neon-low", "effort": None})
+        self.assertIn("overflow agent ollama down: trying antigravity", decision["reasons"])
+        self.assertEqual(decision["alternate"], {"agent": "antigravity", "model": "gemini-4-neon-low", "effort": None})
+        with with_agents({"agents": {"custom": custom, "tiers": {"0": "studio"}}}), \
+                mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "1"}):
+            self.assertEqual(route.decide({"id": "t"}, answers(MECHANICAL), None)["alternate"]["agent"], "claude")  # no fallback set
+
+    def test_claude_only_min_tier_raises_reviews(self):
+        settings = {"agents": {"claude_only": {"min_tier": 2}}}
+        self.assertEqual(load_settings(settings)[3], [])
+        with with_agents(settings):
+            review = route.decide({"id": "t", "kind": "code-review"}, answers(MECHANICAL), None)
+            work = route.decide({"id": "t"}, answers(MECHANICAL), None)
+            capped = route.decide({"id": "t", "kind": "review", "max_tier": 1}, answers(MECHANICAL), None)
+            top = route.decide({"id": "t", "kind": "critic"}, answers(FRONTIER), None)
+        self.assertEqual((review["tier"], review["agent"], review["model"]), (2, "claude", "opus"))
+        self.assertIn("kind review: claude_only min_tier 2", review["reasons"])
+        self.assertEqual((work["tier"], top["tier"], top["model"], capped["tier"]), (0, 3, "fable", 1))
+        warnings = load_settings({"agents": {"claude_only": {"min_tier": 5}}})[3]
+        self.assertTrue(any("min_tier must be" in line for line in warnings))
+
+    def test_only_launch_is_required_and_overflow_can_have_its_own_cap(self):
+        settings = {"agents": {"custom": {
+            "first": {"launch": "first-worker", "max_concurrent": 1, "overflow": "second"},
+            "second": {"launch": "second-worker", "max_concurrent": 2},
+            "bare": {"launch": "bare-worker"},
+        }, "default": "first"}}
+        with with_agents(settings), mock.patch.object(route, "backend_is_up") as probe:
+            decision = route.decide({"id": "t"}, answers(STANDARD), None)
+            bare = route.decide({"id": "t", "agent": "bare"}, answers(STANDARD), None)
+        self.assertIsNone(decision["model"])
+        self.assertEqual(decision["overflow"], {
+            "agent": "second", "launch": "second-worker", "model": None, "max_concurrent": 2,
+            "overflow": {"agent": "claude", "model": "sonnet", "effort": None},
+        })
+        self.assertEqual(bare["launch"], "bare-worker")
+        probe.assert_not_called()
+
+    def test_invalid_custom_fields_and_cycles_warn_without_breaking_routing(self):
+        settings = {"agents": {"custom": {
+            "claude": {"launch": "other-worker"}, "missing": {"model": "small"},
+            "a": {"launch": "a-worker", "max_concurrent": 1, "when_down": "a", "overflow": "b"},
+            "b": {"launch": "b-worker", "health_url": "bad://url", "max_concurrent": False, "overflow": "a"},
+            "c": {"launch": "c-worker", "when_down": "missing"},
+        }, "tiers": {"1": "missing"}}}
+        _, _, agents, warnings = load_settings(settings)
+        self.assertEqual(set(agents["custom"]), {"a", "b", "c"})
+        self.assertEqual(agents["tiers"], {})
+        self.assertEqual(agents["custom"]["a"], {"launch": "a-worker", "max_concurrent": 1})
+        self.assertEqual(agents["custom"]["b"], {"launch": "b-worker"})
+        for message in ("reserved", "launch must", "invalid health_url", "positive integer", "when_down cycle",
+                        "overflow cycle", "c.when_down: unknown agent", "tier 1: unknown agent"):
+            self.assertIn(message, "\n".join(warnings))
+        with with_agents(settings):
+            decision = route.decide({"id": "t", "agent": "a"}, answers(STANDARD), None)
+        self.assertEqual(decision["overflow"]["agent"], "claude")
+
+    def test_project_can_select_custom_agents_from_user_settings(self):
+        project = {"agents": {"tiers": {"1": "proxy"}, "custom": {"proxy": {"launch": "project-worker"}}}}
+        _, _, agents, warnings = load_settings(self.settings, project)
+        self.assertEqual(agents["tiers"][1]["agent"], "proxy")
+        self.assertEqual(agents["custom"]["proxy"]["launch"], "proxy-worker")
+        self.assertIn("agents.custom must be defined in user settings", warnings[0])
+
+
+class SecondOpinion(unittest.TestCase):
+    settings = {
+        "agents": {
+            "tiers": {"0": "codex", "1": "codex", "2": "antigravity", "3": "claude"},
+            "claude_only": {"kinds": ["review", "check", "critic", "advisor"], "min_tier": 2},
+            "second_opinion": {
+                "agent": "antigravity",
+                "model": "gemini-4-argon-high",
+                "when": {"min_tier": 3, "min_risky": 0.7},
+            },
+        }
+    }
+
+    def test_off_by_default(self):
+        for probabilities, risky in ((FRONTIER, 0.1), (HARD, 0.8)):
+            decision = route.decide({"id": "t"}, answers(probabilities, risky=risky), None)
+            self.assertNotIn("second_opinion", decision)
+
+    def test_triggers_on_min_tier_and_min_risky(self):
+        self.assertEqual(load_settings(self.settings)[3], [])
+        with with_agents(self.settings):
+            tier3 = route.decide({"id": "t"}, answers(FRONTIER, risky=0.1), None)
+            risky_t2 = route.decide({"id": "t"}, answers(HARD, risky=0.8), None)
+            both = route.decide({"id": "t"}, answers(FRONTIER, risky=0.8), None)
+            plain_t1 = route.decide({"id": "t"}, answers(STANDARD, risky=0.1), None)
+            mild_t2 = route.decide({"id": "t"}, answers(HARD, risky=0.5), None)
+        expected = {"agent": "antigravity", "model": "gemini-4-argon-high", "effort": None, "read_only": True}
+        self.assertEqual(tier3["second_opinion"], {**expected, "reason": "tier 3"})
+        self.assertIn("second_opinion antigravity (gemini-4-argon-high): tier 3", tier3["reasons"])
+        self.assertEqual(risky_t2["tier"], 2)
+        self.assertEqual(risky_t2["second_opinion"], {**expected, "reason": "risky 0.8"})
+        self.assertEqual(both["second_opinion"], {**expected, "reason": "tier 3, risky 0.8"})
+        self.assertNotIn("second_opinion", plain_t1)
+        self.assertNotIn("second_opinion", mild_t2)
+
+    def test_claude_only_reviews_stay_claude_and_do_not_trigger_second_opinion(self):
+        with with_agents(self.settings):
+            review = route.decide({"id": "t", "kind": "review"}, answers(FRONTIER, risky=0.8), None)
+            low_review = route.decide({"id": "t", "kind": "code-review"}, answers(MECHANICAL, risky=0.1), None)
+        self.assertEqual((review["tier"], review["agent"], review["model"]), (3, "claude", "fable"))
+        self.assertNotIn("second_opinion", review)
+        self.assertEqual((low_review["tier"], low_review["agent"], low_review["model"]), (2, "claude", "opus"))
+        self.assertNotIn("second_opinion", low_review)
+
+    def test_uses_final_tier_after_floors_and_caps(self):
+        with with_agents(self.settings):
+            raised = route.decide({"id": "t", "min_tier": 3}, answers(MECHANICAL, risky=0.1), None)
+            capped = route.decide({"id": "t", "max_tier": 2}, answers(FRONTIER, risky=0.1), None)
+        self.assertEqual(raised["second_opinion"]["reason"], "tier 3")
+        self.assertNotIn("second_opinion", capped)
+
+    def test_project_can_disable_second_opinion(self):
+        _, _, agents, warnings = load_settings(self.settings, {"agents": {"second_opinion": False}})
+        self.assertEqual(warnings, [])
+        self.assertIsNone(agents["second_opinion"])
+
+    def test_invalid_second_opinion_warns_without_breaking_routing(self):
+        for bad, needle in (
+            ("antigravity", "must be an object or false"),
+            ({"agent": "antigravity", "model": "gemini-4-argon-high"}, "when must be an object"),
+            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {}}, "must set min_tier or min_risky"),
+            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {"min_tier": 9}}, "min_tier must be"),
+            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {"min_risky": 1.5}}, "min_risky must be"),
+            ({"agent": "antigravity", "effort": "high", "when": {"min_tier": 3}}, "does not accept effort"),
+        ):
+            with self.subTest(bad=bad):
+                _, _, agents, warnings = load_settings({"agents": {"second_opinion": bad}})
+                self.assertIsNone(agents["second_opinion"])
+                self.assertTrue(any(needle in line for line in warnings), warnings)
+
+    def test_settings_summary_includes_second_opinion_when_configured(self):
+        with with_agents(self.settings):
+            summary = route.agents_summary()
+        self.assertEqual(summary["second_opinion"]["model"], "gemini-4-argon-high")
+        self.assertEqual(summary["second_opinion"]["when"], {"min_tier": 3, "min_risky": 0.7})
+        with with_agents(DAN):
+            self.assertNotIn("second_opinion", route.agents_summary())
 
 
 class AgentOutputAndLog(unittest.TestCase):

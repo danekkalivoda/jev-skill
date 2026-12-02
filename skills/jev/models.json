@@ -34,6 +34,9 @@
       "codex": {
         "family": "luna",
         "reasoning_effort": "medium"
+      },
+      "antigravity": {
+        "model": "gemini-4-neon-low"
       }
     },
     {
@@ -45,6 +48,9 @@
       "codex": {
         "family": "sol",
         "reasoning_effort": "medium"
+      },
+      "antigravity": {
+        "model": "gemini-4-neon-medium"
       }
     },
     {
@@ -56,6 +62,9 @@
       "codex": {
         "family": "sol",
         "reasoning_effort": "high"
+      },
+      "antigravity": {
+        "model": "gemini-4-neon-high"
       }
     },
     {
@@ -68,6 +77,9 @@
       "codex": {
         "family": "astra",
         "reasoning_effort": "xhigh"
+      },
+      "antigravity": {
+        "model": "gemini-4-neon-xhigh"
       }
     }
   ],
@@ -111,9 +123,14 @@
   "agents": {
     "claude_models": ["haiku", "sonnet", "opus", "fable"],
     "codex_families": ["luna", "sol", "astra", "terra"],
+    "antigravity_models": [
+      "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+      "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"
+    ],
     "efforts": {
       "claude": ["low", "medium", "high", "xhigh", "max"],
-      "codex": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "antigravity": []
     },
     "claude_only_kinds": ["review", "check", "critic", "advisor"]
   },

@@ -1,6 +1,6 @@
 ---
 name: jev
-description: Orchestrator mode with model routing by TypeSafe Jev. The main agent stops doing the work itself and becomes a dispatcher - it splits the job into tasks, asks Jev (via route.py) how hard each task is, and spawns each subagent on the cheapest model that can do it (Claude Haiku/Sonnet/Opus/Fable, Codex Luna/Sol/Astra). Use on /jev or $jev, or when the user asks to orchestrate work through subagents with cost-aware model choice.
+description: Orchestrator mode with model routing by TypeSafe Jev. The main agent stops doing the work itself and becomes a dispatcher - it splits the job into tasks, asks Jev (via route.py) how hard each task is, and spawns each subagent on the cheapest model that can do it (Claude Haiku/Sonnet/Opus/Fable, Codex Luna/Sol/Astra, Gemini Neon through Antigravity). Use on /jev or $jev, or when the user asks to orchestrate work through subagents with cost-aware model choice.
 ---
 
 # Jev orchestrator
@@ -45,19 +45,38 @@ You do not pick models by feel. That is the point of this skill: orchestrators p
    (for example a skill that writes files for a read-only task).
 5. **Verify** each result yourself, cheaply: read the diff, run the relevant check. Do not trust a subagent's "done".
    `risky` of 0.7 or more means verification is mandatory and should be thorough.
+   If the decision includes `second_opinion`, also run that read-only second opinion after the work is done, **in addition to** the normal Claude review (never instead of it); see `second_opinion` under Spawning.
 6. **On failure** (the subagent could not do the task), route it again with `"attempt": 1` and `"prev_tier": <tier that failed>`.
    The new tier is at least `prev_tier` + 1. It escalates to the user only when `prev_tier` was 3.
    Improve the brief with what you learned from the failure.
    A fix round after a review is not a failure. Send the review findings back to the same subagent with SendMessage. Do not route a new task.
+   At most **3 fix rounds** on the same task (Dan's project leads use 2, see rizeni-sub-agentu): if the task still does not pass after 3 fix rounds, stop and ask the user (escalate) — do not start round 4.
 7. **Integrate** and report to the user: what was done, which tiers ran, what failed and why.
    If a fallback model was used, say once which model ran instead.
 
 ## Spawning
 
-Every decision names the agent to start: `agent` (`claude` or `codex`), with `model` and `effort` to pass. Use these three fields, not `claude` or `codex`.
-Without user settings `agent` is always `claude`, so nothing changes. Do not choose the agent yourself.
-Tell `route.py` what the task is, so the user's rules can apply: add `"kind": "review"` (also `check`, `critic`, `advisor`) to a task that judges someone's work,
-and `"read_only": true` to a task that changes no files. Add `"agent": "claude"` or `"codex"` with `"agent_reason"` only when the user asked for that agent for this task.
+**In Orca (single command for every agent):** always start Orca workers (`claude`, `codex`, `antigravity`, and custom agents such as `studio`) through `spawn.py` — never pass `--agent`/`--model` yourself or call `orca orchestration worker-start` directly:
+```
+python3 ~/.agents/skills/jev/spawn.py \
+  --worktree <selector> --task-title "SUB: <short task>" \
+  --spec-file <spec.md> --brief "<English task brief>" \
+  [--item <n>] [--kind review|check|critic|advisor] [--read-only] [--browser] \
+  [--min-tier N --min-tier-reason "<reason>"] [--on <server>] [--dry-run]
+```
+- `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, and prints `agent`, `model`, `reasons` and `dispatchId` as JSON.
+- If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
+- **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` to start `decision["alternate"]` (fails clearly if `alternate` is `null`). Use only after a subscription/quota limit, never for a launch error.
+- **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --dan-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
+- A `max_concurrent` cap on custom agents counts every live Claude session on that backend, however it was started, so never start such a session outside `spawn.py`, and close finished custom-agent terminals (below) or they keep occupying a slot.
+
+**Outside Orca** (or when using `route.py` directly): every decision names the agent to start in `agent` (`claude`, `codex`, `antigravity`, or a user-defined agent), with `model` and `effort` for the built-in agents.
+Without agent settings or an explicit request the default is `claude`. Do not choose the agent yourself.
+Tell `route.py` / `spawn.py` what the task is, so the user's rules can apply: `"kind": "review"` (also `check`, `critic`, `advisor`) for a task that judges someone's work,
+`"read_only": true` (`--read-only`) for a task that changes no files, and `"browser": true` (`--browser`) for a task whose DONE WHEN needs verification in a browser
+(Aside, real clicks or drags, screenshots that must be read). A `browser` task always runs on Claude; custom and local agents get stuck on browser work.
+When a task both writes code and needs browser verification, split it: the code task (no flag, may go to a cheap agent) and a separate
+browser-verification task with `--browser` / `"browser": true`.
 
 **agent = claude, in Claude Code** (Agent tool):
 - Pass `model` and choose the subagent_type that fits the task
@@ -67,27 +86,43 @@ and `"read_only": true` to a task that changes no files. Add `"agent": "claude"`
   Rate limits, overload, timeouts and other errors are not a reason to fall back: retry the same model or report.
   This is not a task failure (step 6): do not route again or set `attempt`/`prev_tier`. If no fallback model is left, ask the user.
 
-**agent = claude, in Orca**: `orca orchestration worker-start --agent claude --model <model> --worktree current --task-title "SUB: ..." --spec "<brief>"`.
-The model is an alias (`haiku`, `sonnet`, `opus`, `fable`); Claude Code's Agent tool and Orca take only aliases. Add `--effort <effort>` only when `effort` is not null.
+**agent = codex, outside Orca** (the Codex CLI is installed and logged in on the user's machine):
+- `codex exec --model <model> -c model_reasoning_effort=<effort> "<brief>"` (add `--sandbox read-only` when `read_only` is true).
 
-**agent = codex, from Claude Code or Orca** (the Codex CLI is installed and logged in on the user's machine):
-- In Orca: `orca orchestration worker-start --agent codex --model <model> --effort <effort> --worktree current --task-title "SUB: ..." --spec "<brief>"`.
-  Pass `--effort` only when `effort` is not null. Follow the project's Orca rules for the other flags.
-- Without Orca: `codex exec --model <model> -c model_reasoning_effort=<effort> "<brief>"` (add `--sandbox read-only` when `read_only` is true).
+**agent = antigravity** (Gemini through Google Antigravity, `agy`):
+- In Orca: started automatically by `spawn.py` via Orca's `worker-start --agent antigravity --model <model>`.
+- Without Orca: do not run `agy` at all. Start the task on `alternate` instead (normally `claude`) and tell the user once. If `alternate` is null or also `antigravity`, report it instead.
+- Google's terms allow the official `agy` TUI and the official `agy acp` in an ACP client. Never run `agy -p`, `agy --print` or `--input-format stream-json`, never wrap those print modes in another agent or script, and never read, copy or reuse its sign-in credentials or tokens.
+
+**Custom agent, outside Orca** (decision includes `launch`):
+- Run in the task directory: `<launch> -p "<brief>" --permission-mode bypassPermissions --output-format json`.
+- If `launch` is a shell function, run the command in the user's interactive shell, for example `zsh -ic '<shell-quoted command>'`. Shell-quote the brief before quoting the whole command.
+- The examples use Claude Code flags. Third-party Claude backends need `bypassPermissions` because auto mode stalls on approvals. For another CLI, pass its supported flags.
+
+**Closing terminal workers** (custom agents): Orca closes only workers it launched itself. A custom-agent worker started in its own terminal (`spawn.py` creating a terminal) stays open after `worker_done`.
+When its result is in and you need no follow-up from it (after its fix rounds), close it: `orca terminal close --terminal <handle>`. Keep it open only while you still send it fixes.
+Never give a finished terminal worker a new, unrelated task: its long context makes every step slow on a local model. Close it and start the new task fresh with `spawn.py`.
 
 **In Codex** (`spawn_agent`), when `agent` is `codex`:
 - Pass `model` and `reasoning_effort` (the `effort` field). Use `agent_type: "explorer"` for read-only tasks and `"worker"` for tasks that write.
   If `agent` is `claude`, there is no Codex-native way to start it; start it through the harness you have for Claude, or tell the user.
 
-**alternate** is the other agent, with its model and effort, for one case only: the chosen agent stopped because the user's subscription limit or quota is used up
+**alternate** is the other agent, with its model and effort (`codex` by default for Claude, or what the `fallback` setting names, such as `antigravity`), for one case only: the chosen agent stopped because the user's subscription limit or quota is used up
 (an error that says so, such as a usage limit or "try again at ..."). Then start the same brief on `alternate` and tell the user once.
 It is `null` when the user's rules forbid it (a review, a topic like security, an agent the user asked for) or when no agent settings exist. Then report the limit instead.
-Do not use `alternate` for any other error, and it is not a task failure: do not route again or set `attempt`/`prev_tier`.
+Use `alternate` only after a quota stop, never for a launch error. A quota stop does not count as a task failure: do not route again or set `attempt`/`prev_tier`.
 After one quota stop, keep sending that agent's tasks to the `alternate` for the rest of the session.
+
+**second_opinion** is an optional post-work read-only review from another model family (configured in `agents.second_opinion`, off by default), emitted on hard or risky tasks (for example final tier 3 or `risky >= 0.7`):
+- It runs **in addition to** the normal Claude review (`claude_only` kinds stay Claude). Never skip or replace the Claude review with it.
+- Spawn it the same way as any other task for that agent: for `antigravity`, open an Orca terminal running the interactive `agy --model <model> --dangerously-skip-permissions` TUI (never `agy -p`, `agy --print`, or `--input-format stream-json`). Without Orca, do not run `agy`; note to the user that the Antigravity second opinion was skipped.
+- Keep the brief strictly read-only (tell it not to edit files) and include: the original task brief, the `DONE WHEN` condition, and the diff or result to review.
+- Send the second opinion's findings to the Claude reviewer or judge them yourself as orchestrator — never send them straight to the worker.
+- Record in your report whether the second opinion found something and whether it changed the outcome (for example `second_opinion: found <issue> (changed outcome)` or `second_opinion: no new findings`) so the pilot can measure its value.
 
 ## Overrides
 
-- Never pick a cheaper model on your own. The only exception is `claude.fallback` (see Spawning).
+- Never pick a cheaper model on your own. The only exceptions are `claude.fallback`, `overflow`, and `alternate` (see Spawning).
 - When Jev's confidence is below `low_confidence_threshold` (0.3 in `models.json`), `route.py` already drops the tier by one; the risky floor still applies afterwards. Do not drop it further by hand.
 - When a task lands on tier 2 but Jev gives tier 0 or 1 a probability of `standard_coverage` (0.15) or more, `route.py` takes tier 1, unless `risky` is `standard_risky_guard` (0.4) or higher. Do not undo it with `min_tier` without a concrete reason.
 - When a task lands on tier 3 but Jev gives tiers 0-2 a probability of `frontier_coverage` (0.4) or more, `route.py` takes tier 2, unless `risky` is `frontier_risky_guard` (0.7) or higher. Same rule: no `min_tier` without a concrete reason.
@@ -99,7 +134,7 @@ After one quota stop, keep sending that agent's tasks to the `alternate` for the
   `quality` +1 or +2 keeps the drops above from firing; -1 or -2 lets more tasks take a cheaper tier.
   A weighted topic (for example `security`) gets its own Jev question; the score is in `topics`, and a match blocks the drops (weight 1),
   raises the task to tier 2 (weight 2), also to tier 3 when Jev gives tier 3 a real share (weight 3), or always to tier 3 (weight 4).
-  The `agents` section of the settings decides who runs a task (Claude or Codex, per tier, with exceptions); it never changes the tier.
+  The `agents` section of the settings picks the agent per tier, with exceptions, after the tier is final.
   The output field `settings` shows what was applied. If `settings.warnings` is not empty, tell the user once. Do not edit the settings yourself.
 - If Jev is unreachable, `route.py` returns `"source": "fallback"` and tier 1 for everything. Tell the user once and continue.
 
@@ -122,6 +157,16 @@ If you notice you are doing a task's real work, stop and delegate it.
   The user's `JEV_PROVIDER` setting decides who serves the judgment model (`typesafe` by default, `openrouter`, or `local`);
   the output field `provider` names it. Do not change the provider yourself. With `local` the low-confidence drop is off.
 - `models.json` - tier to model table and policy numbers (coverage 0.8, risky floor, thresholds).
-  Models are named by family only, never by version: Claude aliases (`haiku`, `sonnet`, `opus`, `fable`) always mean the newest version,
+  Models are named by family only, never by version:
+  Claude aliases (`haiku`, `sonnet`, `opus`, `fable`) always mean the newest version,
   and Codex families (`luna`, `sol`, `astra`) resolve to the newest listed `gpt-N-<family>` in `~/.codex/models_cache.json`.
-  Use the model `route.py` prints; do not substitute a version you remember.
+  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-argon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`.
+  Use the model `route.py` prints; do not substitute a version you remember. For custom agents, the configured `launch` selects the model.
+
+## Configure for your subscriptions
+
+`~/.config/jev/settings.json` supports any subscription mix without requiring Claude Code:
+- **Claude only:** no `agents` section needed (or `{"agents": {"default": "claude", "fallback": false}}`).
+- **Codex only:** `{"agents": {"default": "codex", "claude_only": {"agent": "codex"}, "fallback": false}}`.
+- **Antigravity only:** `{"agents": {"default": "antigravity", "claude_only": {"agent": {"agent": "antigravity", "model": "gemini-4-neon-high"}}, "fallback": false}}`.
+- **Mix:** set `agents.tiers` per tier (e.g. `codex` on 0-1, `claude` on 2-3) and `agents.fallback` to your backup subscription.
