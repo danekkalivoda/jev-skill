@@ -4,6 +4,8 @@ All notable changes to the jev skill. Newest first.
 
 ## Unreleased
 
+## 1.8.0
+
 - `spawn.py`: append a `{"source": "spawn", ...}` entry to `decisions.jsonl` after every worker start (and on `--dry-run`, with `dry_run: true`), recording `dispatchId`, `task_title`, `item` (if given), `requested` vs `actual` agent/model, the `select_agent` overflow/down `chain`, `use_alternate`, override info (`override`, `user_said`), and optional `reviews`. Add optional `--reviews <dispatchId>` flag (logged only, no effect on routing). Log write errors never stop the worker from starting.
 
 ## 1.7.1
