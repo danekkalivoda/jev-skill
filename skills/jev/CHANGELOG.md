@@ -4,6 +4,8 @@ All notable changes to the jev skill. Newest first.
 
 ## Unreleased
 
+## 1.7.0
+
 - Add optional `agents.claude_only.agent` (same spec shape as a tier entry) to route `claude_only` exceptions (browser, reviews, topics) to another agent/model (such as `codex` or `antigravity` Gemini) instead of plain `claude`, so `jev` works with any subscription mix. Document single- and multi-subscription configs in `README.md` and `SKILL.md`.
 - `spawn.py` is now the single command to start any Orca worker (built-in `claude`, `codex`, `antigravity`, and custom agents like `studio`). It routes the task via `route.route_tasks()` itself (no `--agent`/`--model`/`--tier` for normal use), stops on `clarify_first` or `escalate_to_user`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and supports `--kind`, `--read-only`, `--browser`, `--min-tier` + `--min-tier-reason`, `--on`, `--dry-run`, `--use-alternate` (usage-limit retry), and `--override-agent`/`--override-model`/`--dan-said` (explicit user-named model, logged to `decisions.jsonl`).
 - `spawn.py` now counts every live Claude session on a custom agent's backend (a process scan of the user's `claude` processes whose environment names the `health_url` host), not only workers it started, and uses `max(tracked, live)` against `max_concurrent`; a failed scan falls back to the tracked count. `SKILL.md` says the cap covers sessions started outside `spawn.py`.
