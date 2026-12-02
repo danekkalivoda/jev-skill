@@ -62,9 +62,9 @@ python3 ~/.agents/skills/jev/spawn.py \
   --worktree <selector> --task-title "SUB: <short task>" \
   --spec-file <spec.md> --brief "<English task brief>" \
   [--item <n>] [--kind review|check|critic|advisor] [--read-only] [--browser] \
-  [--min-tier N --min-tier-reason "<reason>"] [--on <server>] [--dry-run]
+  [--reviews <dispatchId>] [--min-tier N --min-tier-reason "<reason>"] [--on <server>] [--dry-run]
 ```
-- `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, and prints `agent`, `model`, `reasons` and `dispatchId` as JSON.
+- `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and appends a `{"source": "spawn", ...}` entry to `decisions.jsonl` (recording `dispatchId`, `requested` vs `actual` agent/model, overflow/down `chain`, `use_alternate`, `override`/`user_said`, `reviews`, and `dry_run`). Pass `--reviews <dispatchId>` on review/check workers to link them to the reviewed work (logged only, no effect on routing).
 - If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
 - **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` to start `decision["alternate"]` (fails clearly if `alternate` is `null`). Use only after a subscription/quota limit, never for a launch error.
 - **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --user-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.

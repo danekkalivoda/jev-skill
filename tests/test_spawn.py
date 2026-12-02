@@ -17,6 +17,14 @@ with mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "
 
 
 class Spawn(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log_file = Path(tmp.name) / "decisions.jsonl"
+        patcher = mock.patch.object(spawn.route, "LOG", self.log_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_counts_only_unsettled_workers_and_prunes_closed_records(self):
         records = {
             "working": {"state": "ready", "liveness": "live", "terminalState": "active"},
@@ -237,8 +245,11 @@ class Spawn(unittest.TestCase):
             self.assertIn("opus", cli.call_args.args)
             self.assertEqual(json.loads(out)["dispatchId"], "ctx_ov")
             logged = json.loads(log_file.read_text(encoding="utf-8").strip())
-            self.assertEqual(logged["source"], "override")
+            self.assertEqual(logged["source"], "spawn")
+            self.assertTrue(logged["override"])
             self.assertEqual(logged["user_said"], "pusť to na opus")
+            self.assertEqual(logged["dispatchId"], "ctx_ov")
+            self.assertEqual(logged["actual"], {"agent": "claude", "model": "opus", "effort": None})
 
     def test_studio_path_routed_keeps_terminal_and_capacity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,3 +327,95 @@ class Spawn(unittest.TestCase):
             self.assertTrue(payload["dry_run"])
             self.assertEqual((payload["agent"], payload["model"], payload["dispatchId"]), ("antigravity", "gemini-4-neon-medium", None))
             self.assertEqual(spec.read_text(encoding="utf-8"), "GOAL: check\n")
+            logged = json.loads(self.log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(logged["source"], "spawn")
+            self.assertTrue(logged["dry_run"])
+            self.assertIsNone(logged["dispatchId"])
+            self.assertEqual(logged["requested"]["agent"], "antigravity")
+            self.assertEqual(logged["actual"], {"agent": "antigravity", "model": "gemini-4-neon-medium", "effort": None})
+
+    def test_logs_actual_agent_and_overflow_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("GOAL: read files\n", encoding="utf-8")
+            custom = {
+                "studio": {"launch": "claude-studio qwen-flash", "model": "qwen-flash",
+                           "max_concurrent": 2, "overflow": "ollama"},
+                "ollama": {"launch": "claude-ollama deepseek", "model": "deepseek-v4"},
+            }
+            decision = {
+                "id": "t1", "tier": 0, "agent": "studio", "model": "qwen-flash", "effort": None,
+                "alternate": None, "reasons": ["jev tier 0"], "clarify_first": False,
+                "escalate_to_user": False, "skill_hint": None,
+            }
+            orca_replies = [
+                {"terminal": {"handle": "term_ol"}},
+                {},
+                {"terminal": {"source": "screen", "tail": ["❯ "]}},
+                {"dispatchId": "ctx_ol"},
+            ]
+            with mock.patch.dict(spawn.os.environ, {"XDG_STATE_HOME": tmp}), \
+                    mock.patch.dict(spawn.route.AGENTS, {"custom": custom}), \
+                    mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}), \
+                    mock.patch.object(spawn, "count_running", return_value=2), \
+                    mock.patch.object(spawn, "count_live_sessions", return_value=2), \
+                    mock.patch.object(spawn, "orca", side_effect=orca_replies):
+                code, out, err = self._run_main([
+                    "--worktree", "path:/repo", "--task-title", "SUB: read", "--item", "17",
+                    "--spec-file", str(spec), "--brief", "Read config files",
+                ])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["agent"], "ollama")
+            logged = json.loads(self.log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(logged["source"], "spawn")
+            self.assertFalse(logged["dry_run"])
+            self.assertEqual(logged["dispatchId"], "ctx_ol")
+            self.assertEqual(logged["task_title"], "SUB: read")
+            self.assertEqual(logged["item"], 17)
+            self.assertEqual(logged["requested"], {"agent": "studio", "model": "qwen-flash", "effort": None, "tier": 0})
+            self.assertEqual(logged["actual"], {"agent": "ollama", "model": "deepseek-v4", "effort": None})
+            self.assertEqual(logged["chain"], [{"agent": "studio", "why": "overflow", "next": "ollama"}])
+            self.assertEqual(logged["why"], "overflow")
+            self.assertFalse(logged["use_alternate"])
+            self.assertFalse(logged["override"])
+
+    def test_reviews_flag_logged_without_affecting_routing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("GOAL: review work\n", encoding="utf-8")
+            decision = {
+                "id": "t1", "tier": 2, "agent": "claude", "model": "opus", "effort": None,
+                "alternate": None, "reasons": ["jev tier 2"], "clarify_first": False,
+                "escalate_to_user": False, "skill_hint": None,
+            }
+            with mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}) as rt, \
+                    mock.patch.object(spawn, "orca", return_value={"dispatchId": "ctx_rev"}):
+                code, _, err = self._run_main([
+                    "--worktree", "current", "--task-title", "SUB: review",
+                    "--spec-file", str(spec), "--brief", "Review auth patch",
+                    "--kind", "review", "--reviews", "ctx_work123",
+                ])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("reviews", rt.call_args.args[0][0])
+            logged = json.loads(self.log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(logged["dispatchId"], "ctx_rev")
+            self.assertEqual(logged["reviews"], "ctx_work123")
+
+    def test_log_write_failure_does_not_stop_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("GOAL: fix\n", encoding="utf-8")
+            decision = {
+                "id": "t1", "tier": 1, "agent": "claude", "model": "sonnet", "effort": None,
+                "alternate": None, "reasons": ["jev tier 1"], "clarify_first": False,
+                "escalate_to_user": False, "skill_hint": None,
+            }
+            with mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}), \
+                    mock.patch.object(spawn.route, "log_entry", side_effect=OSError("disk full")), \
+                    mock.patch.object(spawn, "orca", return_value={"dispatchId": "ctx_ok"}):
+                code, out, err = self._run_main([
+                    "--worktree", "current", "--task-title", "SUB: fix",
+                    "--spec-file", str(spec), "--brief", "Fix typo",
+                ])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["dispatchId"], "ctx_ok")

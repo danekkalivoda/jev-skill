@@ -263,12 +263,51 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tier-reason", help="Reason for --min-tier (required when --min-tier is set)")
     parser.add_argument("--on", metavar="SERVER", help="Remote Orca server for worker-start")
     parser.add_argument("--use-alternate", action="store_true", help="Re-route and start decision['alternate'] (usage-limit retry only)")
+    parser.add_argument("--reviews", metavar="DISPATCH_ID", help="Dispatch ID of the work this worker reviews/checks (logged only)")
     parser.add_argument("--override-agent", help="Explicit agent named by the user (requires --override-model and --user-said)")
     parser.add_argument("--override-model", help="Explicit model named by the user (requires --override-agent and --user-said)")
     parser.add_argument("--user-said", help="Quote of the user's words naming the model (required with --override-*)")
     parser.add_argument("--dan-said", dest="user_said", help=argparse.SUPPRESS)  # old name, kept for 1.7.0 callers
     parser.add_argument("--dry-run", action="store_true", help="Route and print what would be started without starting a worker")
     return parser
+
+
+def log_spawn(
+    args: argparse.Namespace,
+    *,
+    requested: dict,
+    actual: dict,
+    chain: list[dict],
+    reasons: list[str],
+    dispatch_id: str | None,
+    is_override: bool,
+) -> None:
+    entry: dict = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "cwd": os.getcwd(),
+        "source": "spawn",
+        "dry_run": bool(args.dry_run),
+        "dispatchId": dispatch_id,
+        "task_title": args.task_title,
+        "requested": requested,
+        "actual": actual,
+        "why": chain[0]["why"] if chain else "ok",
+        "chain": chain,
+        "reasons": reasons,
+        "use_alternate": bool(args.use_alternate),
+        "override": is_override,
+    }
+    if args.item is not None:
+        entry["item"] = args.item
+    if is_override:
+        entry["user_said"] = args.user_said.strip()
+    reviews = (args.reviews or "").strip()
+    if reviews:
+        entry["reviews"] = reviews
+    try:
+        route.log_entry(entry)
+    except Exception:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -312,15 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         tier: int | None = None
         reasons = [f"override (user said: {args.user_said.strip()})"]
         hint_name: str | None = None
-        if not args.dry_run:
-            route.log_entry({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "cwd": os.getcwd(),
-                "source": "override",
-                "user_said": args.user_said.strip(),
-                "task_title": args.task_title,
-                "decisions": [{"id": "t1", "agent": agent, "model": model, "effort": None, "reasons": reasons}],
-            })
+        requested = {"agent": agent, "model": model, "effort": None, "tier": None}
     else:
         task: dict = {"id": "t1", "brief": brief}
         if args.kind:
@@ -344,6 +375,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"spawn.py: escalate_to_user: task requires user decision; "
                   f"{'; '.join(reasons)}", file=sys.stderr)
             return 2
+        req_agent = decision["agent"]
+        req_model = decision.get("model") or (custom[req_agent].get("model") if req_agent in custom else None)
+        requested = {"agent": req_agent, "model": req_model, "effort": decision.get("effort"), "tier": tier}
         if args.use_alternate:
             alt = decision.get("alternate")
             if not alt:
@@ -354,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
             effort = alt.get("effort")
             reasons.append(f"using alternate {agent} ({model})")
         else:
-            agent = decision["agent"]
+            agent = req_agent
             model = decision.get("model")
             effort = decision.get("effort")
         hint_name = skill_hint_name(decision.get("skill_hint"))
@@ -369,6 +403,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             final_model = model
             preview = ["orca", *build_dispatch_args(args, agent, model=model, effort=effort)]
+        log_spawn(
+            args,
+            requested=requested,
+            actual={"agent": agent, "model": final_model, "effort": effort},
+            chain=[],
+            reasons=reasons,
+            dispatch_id=None,
+            is_override=is_override,
+        )
         print(json.dumps({
             "dry_run": True,
             "agent": agent,
@@ -421,6 +464,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"spawn.py: {error}", file=sys.stderr)
         return 1
 
+    log_spawn(
+        args,
+        requested=requested,
+        actual={"agent": final_agent, "model": final_model, "effort": final_effort},
+        chain=chain,
+        reasons=reasons,
+        dispatch_id=dispatch,
+        is_override=is_override,
+    )
     print(json.dumps({
         "agent": final_agent,
         "model": final_model,
