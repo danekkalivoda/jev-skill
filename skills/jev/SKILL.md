@@ -164,7 +164,7 @@ If you notice you are doing a task's real work, stop and delegate it.
   Models are named by family only, never by version:
   Claude aliases (`haiku`, `sonnet`, `opus`, `fable`) always mean the newest version,
   and Codex families (`luna`, `sol`, `astra`) resolve to the newest listed `gpt-N-<family>` in `~/.codex/models_cache.json`.
-  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-argon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`.
+  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-carbon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`.
   Use the model `route.py` prints; do not substitute a version you remember. For custom agents, the configured `launch` selects the model.
 
 ## Configure for your subscriptions

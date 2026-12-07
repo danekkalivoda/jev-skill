@@ -731,7 +731,7 @@ class SecondOpinion(unittest.TestCase):
             "claude_only": {"kinds": ["review", "check", "critic", "advisor"], "min_tier": 2},
             "second_opinion": {
                 "agent": "antigravity",
-                "model": "gemini-4-argon-high",
+                "model": "gemini-4-carbon-high",
                 "when": {"min_tier": 3, "min_risky": 0.7},
             },
         }
@@ -750,9 +750,9 @@ class SecondOpinion(unittest.TestCase):
             both = route.decide({"id": "t"}, answers(FRONTIER, risky=0.8), None)
             plain_t1 = route.decide({"id": "t"}, answers(STANDARD, risky=0.1), None)
             mild_t2 = route.decide({"id": "t"}, answers(HARD, risky=0.5), None)
-        expected = {"agent": "antigravity", "model": "gemini-4-argon-high", "effort": None, "read_only": True}
+        expected = {"agent": "antigravity", "model": "gemini-4-carbon-high", "effort": None, "read_only": True}
         self.assertEqual(tier3["second_opinion"], {**expected, "reason": "tier 3"})
-        self.assertIn("second_opinion antigravity (gemini-4-argon-high): tier 3", tier3["reasons"])
+        self.assertIn("second_opinion antigravity (gemini-4-carbon-high): tier 3", tier3["reasons"])
         self.assertEqual(risky_t2["tier"], 2)
         self.assertEqual(risky_t2["second_opinion"], {**expected, "reason": "risky 0.8"})
         self.assertEqual(both["second_opinion"], {**expected, "reason": "tier 3, risky 0.8"})
@@ -783,10 +783,10 @@ class SecondOpinion(unittest.TestCase):
     def test_invalid_second_opinion_warns_without_breaking_routing(self):
         for bad, needle in (
             ("antigravity", "must be an object or false"),
-            ({"agent": "antigravity", "model": "gemini-4-argon-high"}, "when must be an object"),
-            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {}}, "must set min_tier or min_risky"),
-            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {"min_tier": 9}}, "min_tier must be"),
-            ({"agent": "antigravity", "model": "gemini-4-argon-high", "when": {"min_risky": 1.5}}, "min_risky must be"),
+            ({"agent": "antigravity", "model": "gemini-4-carbon-high"}, "when must be an object"),
+            ({"agent": "antigravity", "model": "gemini-4-carbon-high", "when": {}}, "must set min_tier or min_risky"),
+            ({"agent": "antigravity", "model": "gemini-4-carbon-high", "when": {"min_tier": 9}}, "min_tier must be"),
+            ({"agent": "antigravity", "model": "gemini-4-carbon-high", "when": {"min_risky": 1.5}}, "min_risky must be"),
             ({"agent": "antigravity", "effort": "high", "when": {"min_tier": 3}}, "does not accept effort"),
         ):
             with self.subTest(bad=bad):
@@ -797,10 +797,58 @@ class SecondOpinion(unittest.TestCase):
     def test_settings_summary_includes_second_opinion_when_configured(self):
         with with_agents(self.settings):
             summary = route.agents_summary()
-        self.assertEqual(summary["second_opinion"]["model"], "gemini-4-argon-high")
+        self.assertEqual(summary["second_opinion"]["model"], "gemini-4-carbon-high")
         self.assertEqual(summary["second_opinion"]["when"], {"min_tier": 3, "min_risky": 0.7})
         with with_agents(DAN):
             self.assertNotIn("second_opinion", route.agents_summary())
+
+    def test_retired_argon_model_maps_to_carbon_and_warns_on_stderr(self):
+        catalog = route.CONFIG["agents"]["antigravity_models"]
+        self.assertFalse(any("argon" in model for model in catalog))
+        for expected_model in ("gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"):
+            self.assertIn(expected_model, catalog)
+
+        legacy = {
+            "agents": {
+                "second_opinion": {
+                    "agent": "antigravity",
+                    "model": "gemini-4-argon-high",
+                    "when": {"min_tier": 3, "min_risky": 0.7},
+                }
+            }
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            _, _, agents, warnings = load_settings(legacy)
+        self.assertEqual(agents["second_opinion"]["model"], "gemini-4-carbon-high")
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gemini-4-argon-high", lines[0])
+        self.assertIn("2026-12-15", lines[0])
+        self.assertIn("gemini-4-carbon-high", lines[0])
+        self.assertTrue(any("2026-12-15" in w and "gemini-4-carbon-high" in w for w in warnings), warnings)
+
+        with mock.patch.object(route, "AGENTS", agents):
+            decision = route.decide({"id": "t"}, answers(FRONTIER, risky=0.8), None)
+        self.assertEqual(decision["second_opinion"]["model"], "gemini-4-carbon-high")
+
+        for old_model, mapped in (
+            ("gemini-4-argon-low", "gemini-4-carbon-low"),
+            ("gemini-4-argon-medium", "gemini-4-carbon-medium"),
+            ("gemini-4-argon-xhigh", "gemini-4-carbon-high"),
+        ):
+            with self.subTest(old_model=old_model):
+                tier_err = io.StringIO()
+                with contextlib.redirect_stderr(tier_err):
+                    _, _, tier_agents, _ = load_settings(
+                        {"agents": {"tiers": {"2": {"agent": "antigravity", "model": old_model}}}}
+                    )
+                self.assertEqual(tier_agents["tiers"][2]["model"], mapped)
+                tier_lines = [line for line in tier_err.getvalue().splitlines() if line.strip()]
+                self.assertEqual(len(tier_lines), 1)
+                self.assertIn(old_model, tier_lines[0])
+                self.assertIn("2026-12-15", tier_lines[0])
+                self.assertIn(mapped, tier_lines[0])
 
 
 class AgentOutputAndLog(unittest.TestCase):

@@ -4,6 +4,7 @@ All notable changes to the jev skill. Newest first.
 
 ## Unreleased
 
+- Remove retired Antigravity `gemini-4-argon-*` models (retired 2026-12-15) from `models.json` and `SKILL.md` in favour of `gemini-4-carbon-low`/`-medium`/`-high`. `route.py` maps any legacy `gemini-4-argon-*` model in user settings to `gemini-4-carbon-<level>` (or `gemini-4-carbon-high` when that level does not exist) and prints a warning line to stderr.
 - Add optional `agents.quota_chain` (ordered per-agent/model fallback chains for quota exhaustion, off by default) and persistent cross-session quota exhaustion state in `~/.local/state/jev/quota.json` (`JEV_QUOTA_STATE` override, default 5 h TTL, or `--until` parsing ISO-8601, relative durations like `5h`/`2h30m`, and clock/reset messages like `"try again at 3pm (Europe/Prague)"`). While a model's limit is active, `route.py` picks the first non-exhausted entry in its `quota_chain` and exposes the next non-exhausted entry as `alternate`; once expired, routing returns to the primary model.
 - Add `route.py --mark-exhausted <agent> [model] [--until <time>]`, `--clear-exhausted <agent> [model]|all`, and `--quota-status`. `spawn.py --use-alternate` now accepts optional `--until <time>` and records the exhausted agent/model to `quota.json` (skipped on `--dry-run`). Document usage in `SKILL.md` and `README.md`.
 

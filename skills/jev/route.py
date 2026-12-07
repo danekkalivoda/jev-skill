@@ -143,6 +143,24 @@ def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
     return custom
 
 
+RETIRED_ANTIGRAVITY_PREFIX = "gemini-4-argon-"
+RETIRED_ANTIGRAVITY_DATE = "2026-12-15"
+RETIRED_ANTIGRAVITY_FALLBACK = "gemini-4-carbon-high"
+
+
+def map_retired_antigravity_model(model: str, warnings: list[str], label: str) -> str:
+    """Map retired gemini-4-argon-* ids to gemini-4-carbon-* (same level if known, else high) and warn on stderr."""
+    if model != "gemini-4-argon" and not model.startswith(RETIRED_ANTIGRAVITY_PREFIX):
+        return model
+    level = model[len(RETIRED_ANTIGRAVITY_PREFIX):] if model.startswith(RETIRED_ANTIGRAVITY_PREFIX) else ""
+    candidate = f"gemini-4-carbon-{level}"
+    replacement = candidate if candidate in CONFIG["agents"]["antigravity_models"] else RETIRED_ANTIGRAVITY_FALLBACK
+    message = f"{label}: antigravity model {model!r} was retired on {RETIRED_ANTIGRAVITY_DATE}; using {replacement!r} instead"
+    warnings.append(message)
+    print(f"jev: warning: {message}", file=sys.stderr)
+    return replacement
+
+
 def parse_agent_spec(value, label: str, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict | None:
     """One tier entry ("codex" or {"agent", "model", "effort"}) as {"agent", "model", "effort"}, or None with a warning."""
     spec = {"agent": value} if isinstance(value, str) else value
@@ -177,6 +195,8 @@ def parse_agent_spec(value, label: str, default_agent: str, names: tuple[str, ..
     if effort is not None and effort not in CONFIG["agents"]["efforts"][agent]:
         warnings.append(f"{label}: unknown {agent} effort {effort!r} (use {', '.join(CONFIG['agents']['efforts'][agent])})")
         return None
+    if agent == "antigravity" and isinstance(model, str):
+        model = map_retired_antigravity_model(model, warnings, label)
     return {"agent": agent, "model": model, "effort": effort}
 
 
@@ -253,8 +273,10 @@ def parse_quota_chain(raw: object, default_agent: str, names: tuple[str, ...], w
                 warnings.append(f"{label}: empty model name")
                 continue
             key_spec = parse_agent_spec({"agent": agent_name, "model": model_name}, label, default_agent, names, warnings)
+            chain_key = f"{key_spec['agent']}:{key_spec['model']}" if key_spec else key
         else:
             key_spec = parse_agent_spec({"agent": key}, label, default_agent, names, warnings)
+            chain_key = key
         if not key_spec:
             continue
         if not isinstance(entries, list):
@@ -266,7 +288,7 @@ def parse_quota_chain(raw: object, default_agent: str, names: tuple[str, ...], w
             if spec:
                 parsed.append(spec)
         if parsed:
-            chains[key] = parsed
+            chains[chain_key] = parsed
     return chains
 
 
