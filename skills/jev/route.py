@@ -22,6 +22,7 @@ Stdlib only, so it runs the same under Claude Code, Codex, or any other agent.
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import os
@@ -33,8 +34,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
@@ -56,16 +59,17 @@ def load_setting(name: str) -> str | None:
     return None
 
 
-AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "fallback", "custom", "second_opinion"}
+AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "fallback", "custom", "second_opinion", "quota_chain"}
 AGENT_SPEC_KEYS = {"agent", "model", "effort"}
 BUILTIN_AGENTS = ("claude", "codex", "antigravity")
 CUSTOM_AGENT_KEYS = {"launch", "model", "health_url", "max_concurrent", "overflow", "when_down"}
+DEFAULT_QUOTA_TTL_SECONDS = 5 * 3600
 
 
 def merge_agents(base: dict, new: dict) -> None:
-    """Merge one settings file's `agents` into the earlier ones: tiers per key, lists and scalars replaced."""
+    """Merge one settings file's `agents` into the earlier ones: tiers/quota_chain per key, lists and scalars replaced."""
     for key, value in new.items():
-        if key == "tiers" and isinstance(value, dict) and isinstance(base.get(key), dict):
+        if key in ("tiers", "quota_chain") and isinstance(value, dict) and isinstance(base.get(key), dict):
             base[key].update(value)
         elif (key in ("read_only", "claude_only") and isinstance(value, dict) and isinstance(base.get(key), dict)
               and (key == "claude_only" or not AGENT_SPEC_KEYS.intersection(value.keys() | base[key].keys()))):
@@ -230,11 +234,48 @@ def parse_second_opinion(raw: object, default_agent: str, names: tuple[str, ...]
     return {**spec, "when": when}
 
 
+def parse_quota_chain(raw: object, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict[str, list[dict]]:
+    """Optional quota-exhaustion fallback chains: {"claude:fable": [spec, ...]} or {"claude": [spec, ...]}."""
+    if raw is None or raw is False:
+        return {}
+    if not isinstance(raw, dict):
+        warnings.append("agents.quota_chain must be an object or false")
+        return {}
+    chains: dict[str, list[dict]] = {}
+    for key, entries in raw.items():
+        label = f"agents.quota_chain.{key}"
+        if not isinstance(key, str) or not key.strip():
+            warnings.append("agents.quota_chain: empty key")
+            continue
+        if ":" in key:
+            agent_name, model_name = key.split(":", 1)
+            if not model_name.strip():
+                warnings.append(f"{label}: empty model name")
+                continue
+            key_spec = parse_agent_spec({"agent": agent_name, "model": model_name}, label, default_agent, names, warnings)
+        else:
+            key_spec = parse_agent_spec({"agent": key}, label, default_agent, names, warnings)
+        if not key_spec:
+            continue
+        if not isinstance(entries, list):
+            warnings.append(f"{label} must be a list of agent specs")
+            continue
+        parsed: list[dict] = []
+        for idx, item in enumerate(entries):
+            spec = parse_agent_spec(item, f"{label}[{idx}]", default_agent, names, warnings)
+            if spec:
+                parsed.append(spec)
+        if parsed:
+            chains[key] = parsed
+    return chains
+
+
 def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
     """Validate the merged `agents` settings. A bad value is dropped with a warning; no section means unconfigured."""
     agents = {"configured": False, "default": "claude", "tiers": {}, "read_only_tiers": {}, "claude_only_topics": [],
               "claude_only_kinds": list(CONFIG["agents"]["claude_only_kinds"]), "claude_only_min_tier": None,
-              "claude_only_browser": True, "claude_only_agent": None, "fallback": True, "custom": {}, "second_opinion": None}
+              "claude_only_browser": True, "claude_only_agent": None, "fallback": True, "custom": {}, "second_opinion": None,
+              "quota_chain": {}}
     if not raw:
         return agents
     agents["configured"] = True
@@ -295,6 +336,8 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
                 agents["fallback"] = spec
     if "second_opinion" in raw:
         agents["second_opinion"] = parse_second_opinion(raw["second_opinion"], default_agent, names, warnings)
+    if "quota_chain" in raw:
+        agents["quota_chain"] = parse_quota_chain(raw["quota_chain"], default_agent, names, warnings)
     return agents
 
 
@@ -670,6 +713,176 @@ def backend_is_up(health_url: str) -> bool:
         connection.close()
 
 
+def quota_state_path() -> Path:
+    override = os.environ.get("JEV_QUOTA_STATE")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "jev/quota.json"
+
+
+def quota_key(agent: str, model: str | None) -> str:
+    return f"{agent}:{model}" if model else agent
+
+
+def format_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+
+
+def _parse_clock(text: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?\s*([ap]m)?", text.strip(), re.I)
+    if not match:
+        return None
+    hour, minute, second, ampm = int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0), match.group(4)
+    if ampm:
+        if not 1 <= hour <= 12:
+            return None
+        hour = (hour % 12) + (12 if ampm.lower() == "pm" else 0)
+    else:
+        if match.group(2) is None or not 0 <= hour <= 23:
+            return None
+    if not (0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    return hour, minute, second
+
+
+def parse_until(raw: str | None, now: float | None = None) -> float:
+    """Parse a quota reset time (ISO-8601, relative like '5h'/'2h30m', or clock like '3pm'/'15:30') into Unix epoch seconds."""
+    now_ts = time.time() if now is None else now
+    if raw is None or not raw.strip():
+        return now_ts + DEFAULT_QUOTA_TTL_SECONDS
+    text = raw.strip()
+    local_tz = datetime.fromtimestamp(now_ts).astimezone().tzinfo
+    tz = local_tz
+    tz_match = re.search(r"\(([^()]+)\)\s*$", text)
+    if tz_match:
+        tz_name = tz_match.group(1).strip()
+        try:
+            tz = timezone.utc if tz_name.upper() == "UTC" else ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            tz = local_tz
+        text = text[:tz_match.start()].strip()
+    phrase = re.search(r"(?:try\s+again\s+at|resets\s+at|resets)\s+(.+)$", text, flags=re.I)
+    if phrase:
+        text = phrase.group(1).strip(" .·-")
+    else:
+        text = re.sub(r"^(?:until|in)\s+", "", text, flags=re.I).strip(" .·-")
+
+    if re.fullmatch(r"(?:\d+\s*[dhms]\s*)+", text, re.I):
+        units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        seconds = sum(int(amount) * units[unit.lower()] for amount, unit in re.findall(r"(\d+)\s*([dhms])", text, re.I))
+        if seconds > 0:
+            return now_ts + seconds
+
+    iso_candidate = re.sub(r"[Zz]$", "+00:00", text)
+    if re.match(r"^\d{4}-\d{2}-\d{2}", iso_candidate):
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+            return dt.timestamp()
+        except ValueError:
+            pass
+
+    now_dt = datetime.fromtimestamp(now_ts, tz=tz)
+    clock = _parse_clock(text)
+    if clock is not None:
+        hour, minute, second = clock
+        target = now_dt.replace(hour=hour, minute=minute, second=second, microsecond=0)
+        if target.timestamp() <= now_ts:
+            target += timedelta(days=1)
+        return target.timestamp()
+
+    date_match = re.fullmatch(r"([a-z]{3,9})\s+(\d{1,2})(?:[,\s]+(?:at\s+)?(.+))?", text, re.I)
+    if date_match and date_match.group(1)[:3].lower() in _MONTHS:
+        month, day = _MONTHS[date_match.group(1)[:3].lower()], int(date_match.group(2))
+        rest = date_match.group(3)
+        clock = _parse_clock(rest) if rest else (0, 0, 0)
+        if clock is not None:
+            hour, minute, second = clock
+            try:
+                target = now_dt.replace(month=month, day=day, hour=hour, minute=minute, second=second, microsecond=0)
+            except ValueError:
+                target = None
+            if target is not None:
+                if target.timestamp() < now_ts - 180 * 86400:
+                    target = target.replace(year=target.year + 1)
+                return target.timestamp()
+
+    raise ValueError(f"cannot parse --until value {raw!r}; use e.g. '5h', '15:30', '3pm', or ISO-8601")
+
+
+def load_quota_state(now: float | None = None) -> dict[str, dict]:
+    """Return active (unexpired) exhausted entries from quota.json. Never raises."""
+    path = quota_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data.get("exhausted", {}) if isinstance(data, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+    except (OSError, ValueError):
+        return {}
+    now_ts = time.time() if now is None else now
+    active: dict[str, dict] = {}
+    for key, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        until_ts = entry.get("until_ts")
+        if not isinstance(until_ts, (int, float)) or isinstance(until_ts, bool):
+            until_str = entry.get("until")
+            try:
+                until_ts = parse_until(until_str, now=now_ts) if isinstance(until_str, str) else None
+            except ValueError:
+                until_ts = None
+        if until_ts is not None and float(until_ts) > now_ts:
+            active[key] = {**entry, "until_ts": float(until_ts), "until": entry.get("until") or format_iso(float(until_ts))}
+    return active
+
+
+def save_quota_state(exhausted: dict[str, dict]) -> Path:
+    path = quota_state_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"exhausted": exhausted}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def mark_exhausted(agent: str, model: str | None = None, until: str | None = None, now: float | None = None) -> dict:
+    now_ts = time.time() if now is None else now
+    until_ts = parse_until(until, now=now_ts)
+    state = load_quota_state(now=now_ts)
+    key = quota_key(agent, model)
+    entry = {
+        "agent": agent,
+        "model": model,
+        "marked_at": format_iso(now_ts),
+        "until": format_iso(until_ts),
+        "until_ts": round(until_ts, 3),
+    }
+    state[key] = entry
+    path = save_quota_state(state)
+    return {"key": key, **entry, "state_file": str(path)}
+
+
+def clear_exhausted(agent: str, model: str | None = None, now: float | None = None) -> dict:
+    now_ts = time.time() if now is None else now
+    state = load_quota_state(now=now_ts)
+    if agent == "all" and model is None:
+        removed = sorted(state.keys())
+        state = {}
+    else:
+        key = quota_key(agent, model)
+        removed = [key] if state.pop(key, None) is not None else []
+    path = save_quota_state(state)
+    return {"removed": removed, "remaining": sorted(state.keys()), "state_file": str(path)}
+
+
 def claude_only_kind(task: dict) -> str | None:
     """The claude_only kind the task is, or None. A kind matches when any word of it is a listed kind:
     "Review ", "code-review" and "review" all count."""
@@ -766,16 +979,71 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
     name = first_up(spec["agent"])
     if name != spec["agent"]:
         spec = {"agent": name}
-    notes = list(health_notes)
+    had_health_fallback = bool(health_notes)
     chosen = launch(spec)
 
-    alternate = None
+    def resolve_candidate(cand_spec: dict) -> dict:
+        cand_name = first_up(cand_spec["agent"], "quota_chain agent")
+        if cand_name != cand_spec["agent"]:
+            cand_spec = {"agent": cand_name}
+        return launch(cand_spec)
+
+    def quota_chain_for(agent_name: str, model_name: str | None) -> list[dict]:
+        chains = AGENTS["quota_chain"]
+        if not chains:
+            return []
+        if model_name:
+            if (direct := chains.get(f"{agent_name}:{model_name}")):
+                return direct
+            if agent_name == "codex":
+                for key, value in chains.items():
+                    if key.startswith("codex:") and latest_codex_model(key.split(":", 1)[1]) == model_name:
+                        return value
+        return chains.get(agent_name, [])
+
+    def exhausted_hit(agent_name: str, model_name: str | None, exhausted: dict[str, dict]) -> dict | None:
+        if model_name and (entry := exhausted.get(f"{agent_name}:{model_name}")):
+            return entry
+        return exhausted.get(agent_name)
+
+    chain_alternate = None
+    chain = quota_chain_for(chosen["agent"], chosen.get("model"))
+    if chain:
+        exhausted = load_quota_state()
+        orig_agent, orig_model = chosen["agent"], chosen.get("model")
+        remaining = chain
+        if (hit := exhausted_hit(orig_agent, orig_model, exhausted)):
+            health_notes.append(f"quota exhausted: {orig_agent} ({orig_model}) until {hit['until']}")
+            switched = False
+            for idx, cand_spec in enumerate(chain):
+                cand = resolve_candidate(cand_spec)
+                if (cand_hit := exhausted_hit(cand["agent"], cand.get("model"), exhausted)):
+                    health_notes.append(f"quota exhausted: {cand['agent']} ({cand.get('model')}) until {cand_hit['until']}")
+                    continue
+                chosen = cand
+                name = cand["agent"]
+                why = f"quota fallback from {orig_agent} ({orig_model}); {why}"
+                remaining = chain[idx + 1:]
+                switched = True
+                break
+            if not switched:
+                remaining = []
+                msg = f"warning: all quota_chain candidates exhausted for {orig_agent} ({orig_model})"
+                warn = f"{warn}; {msg}" if warn else msg
+        if forced not in agent_names:
+            for cand_spec in remaining:
+                cand = launch(cand_spec)
+                if not exhausted_hit(cand["agent"], cand.get("model"), exhausted):
+                    chain_alternate = cand
+                    break
+
+    alternate = chain_alternate
     fallback = AGENTS["fallback"]
-    if not pinned and fallback:
+    if alternate is None and not pinned and fallback:
         alternate = defaults["codex" if name == "claude" else "claude"]
         # A built-in fallback applies to every agent. A custom one only to built-in agents with no health fallback,
         # because the custom fallback agent may be the one that is down.
-        if isinstance(fallback, dict) and (fallback["agent"] in BUILTIN_AGENTS or (name not in custom and not notes)):
+        if isinstance(fallback, dict) and (fallback["agent"] in BUILTIN_AGENTS or (name not in custom and not had_health_fallback)):
             target = fallback["agent"]
             if target != name and not (name == "claude" and "max_concurrent" in custom.get(target, {})):
                 alternate = launch(fallback)
@@ -962,6 +1230,7 @@ def agents_summary() -> dict | None:
                         **({"min_tier": AGENTS["claude_only_min_tier"]} if AGENTS["claude_only_min_tier"] is not None else {}),
                         **({"agent": AGENTS["claude_only_agent"]} if AGENTS["claude_only_agent"] is not None else {})},
         "fallback": AGENTS["fallback"],
+        **({"quota_chain": AGENTS["quota_chain"]} if AGENTS["quota_chain"] else {}),
         **({"second_opinion": AGENTS["second_opinion"]} if AGENTS["second_opinion"] else {}),
     }
 
@@ -1055,7 +1324,60 @@ def route_tasks(tasks: list[dict]) -> dict:
     return output
 
 
-def main() -> int:
+def _split_target_args(values: list[str], parser: argparse.ArgumentParser) -> tuple[str, str | None]:
+    if len(values) == 1:
+        item = values[0].strip()
+        if ":" in item:
+            agent, model = item.split(":", 1)
+            if not agent.strip() or not model.strip():
+                parser.error(f"invalid target {item!r}; use <agent> [model] or <agent>:<model>")
+            return agent.strip(), model.strip()
+        if not item:
+            parser.error("agent name must not be empty")
+        return item, None
+    if len(values) == 2:
+        agent, model = values[0].strip(), values[1].strip()
+        if not agent or not model:
+            parser.error("agent and model must not be empty")
+        return agent, model
+    parser.error("expected <agent> [model] (or <agent>:<model>)")
+
+
+def _run_cli_action(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="route.py", description="Route tasks via Jev (stdin JSON) or manage quota exhaustion state.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--mark-exhausted", nargs="+", metavar="AGENT",
+                       help="Record quota exhaustion for <agent> [model] (or <agent>:<model>)")
+    group.add_argument("--clear-exhausted", nargs="+", metavar="AGENT",
+                       help="Clear quota exhaustion for <agent> [model], <agent>:<model>, or 'all'")
+    group.add_argument("--quota-status", action="store_true",
+                       help="Print active (unexpired) quota exhaustion records as JSON")
+    parser.add_argument("--until", help="Quota reset time (e.g. '5h', '15:30', '3pm', ISO-8601; default 5h)")
+    args = parser.parse_args(argv)
+    if args.until and not args.mark_exhausted:
+        parser.error("--until requires --mark-exhausted")
+    if args.mark_exhausted:
+        agent, model = _split_target_args(args.mark_exhausted, parser)
+        try:
+            result = mark_exhausted(agent, model, until=args.until)
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.clear_exhausted:
+        agent, model = _split_target_args(args.clear_exhausted, parser)
+        result = clear_exhausted(agent, model)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.quota_status:
+        print(json.dumps({"state_file": str(quota_state_path()), "exhausted": load_quota_state()}, ensure_ascii=False, indent=2))
+        return 0
+    parser.error("no action given; pipe JSON tasks on stdin or pass --mark-exhausted / --clear-exhausted / --quota-status")
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv:
+        return _run_cli_action(argv)
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw)
@@ -1078,4 +1400,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

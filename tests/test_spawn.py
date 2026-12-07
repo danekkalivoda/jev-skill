@@ -21,9 +21,13 @@ class Spawn(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.log_file = Path(tmp.name) / "decisions.jsonl"
-        patcher = mock.patch.object(spawn.route, "LOG", self.log_file)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.quota_file = Path(tmp.name) / "quota.json"
+        log_patcher = mock.patch.object(spawn.route, "LOG", self.log_file)
+        log_patcher.start()
+        self.addCleanup(log_patcher.stop)
+        quota_patcher = mock.patch.dict(os.environ, {"JEV_QUOTA_STATE": str(self.quota_file)})
+        quota_patcher.start()
+        self.addCleanup(quota_patcher.stop)
 
     def test_counts_only_unsettled_workers_and_prunes_closed_records(self):
         records = {
@@ -419,3 +423,46 @@ class Spawn(unittest.TestCase):
                 ])
             self.assertEqual(code, 0, err)
             self.assertEqual(json.loads(out)["dispatchId"], "ctx_ok")
+
+    def test_use_alternate_records_quota_exhaustion_and_dry_run_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("GOAL: hard task\n", encoding="utf-8")
+            decision = {
+                "id": "t1", "tier": 3, "agent": "claude", "model": "fable", "effort": None,
+                "alternate": {"agent": "antigravity", "model": "gemini-4-carbon-high", "effort": None},
+                "reasons": ["jev tier 3"], "clarify_first": False, "escalate_to_user": False, "skill_hint": None,
+            }
+            # --dry-run must not write quota state
+            with mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}), \
+                    mock.patch.object(spawn, "orca") as cli:
+                code, _, err = self._run_main([
+                    "--worktree", "current", "--task-title", "SUB: hard",
+                    "--spec-file", str(spec), "--brief", "Hard task",
+                    "--use-alternate", "--until", "3h", "--dry-run",
+                ])
+            self.assertEqual(code, 0, err)
+            cli.assert_not_called()
+            self.assertFalse(self.quota_file.exists())
+
+            # Real --use-alternate records exhaustion with --until and starts alternate
+            with mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}), \
+                    mock.patch.object(spawn, "orca", return_value={"dispatchId": "ctx_c"}) as cli:
+                code, out, err = self._run_main([
+                    "--worktree", "current", "--task-title", "SUB: hard",
+                    "--spec-file", str(spec), "--brief", "Hard task",
+                    "--use-alternate", "--until", "3h",
+                ])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual((payload["agent"], payload["model"]), ("antigravity", "gemini-4-carbon-high"))
+            self.assertTrue(any("marked quota exhausted: claude:fable" in r for r in payload["reasons"]))
+            state = spawn.route.load_quota_state()
+            self.assertIn("claude:fable", state)
+
+            # --until without --use-alternate is rejected
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    spawn.main(["--worktree", "current", "--task-title", "SUB: hard",
+                                "--spec-file", str(spec), "--brief", "Hard task", "--until", "3h"])
+            self.assertEqual(ctx.exception.code, 2)

@@ -262,7 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tier", type=int, choices=range(len(route.TIERS)), help="Minimum tier floor (0-3)")
     parser.add_argument("--min-tier-reason", help="Reason for --min-tier (required when --min-tier is set)")
     parser.add_argument("--on", metavar="SERVER", help="Remote Orca server for worker-start")
-    parser.add_argument("--use-alternate", action="store_true", help="Re-route and start decision['alternate'] (usage-limit retry only)")
+    parser.add_argument("--use-alternate", action="store_true", help="Re-route, record quota exhaustion, and start decision['alternate'] (usage-limit retry only)")
+    parser.add_argument("--until", help="Quota reset time for --use-alternate (e.g. '3pm', '5h', ISO-8601; default 5h)")
     parser.add_argument("--reviews", metavar="DISPATCH_ID", help="Dispatch ID of the work this worker reviews/checks (logged only)")
     parser.add_argument("--override-agent", help="Explicit agent named by the user (requires --override-model and --user-said)")
     parser.add_argument("--override-model", help="Explicit model named by the user (requires --override-agent and --user-said)")
@@ -317,6 +318,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"spec file does not exist: {args.spec_file}")
     spec_path = args.spec_file.resolve()
     args.spec_file = str(spec_path)
+
+    if args.until and not args.use_alternate:
+        parser.error("--until requires --use-alternate")
+    if args.until:
+        try:
+            route.parse_until(args.until)
+        except ValueError as error:
+            parser.error(str(error))
 
     custom = route.AGENTS["custom"]
     override_fields = (args.override_agent, args.override_model, args.user_said)
@@ -383,6 +392,12 @@ def main(argv: list[str] | None = None) -> int:
             if not alt:
                 print("spawn.py: --use-alternate requested, but decision has no alternate (alternate is null)", file=sys.stderr)
                 return 1
+            if not args.dry_run:
+                try:
+                    marked = route.mark_exhausted(req_agent, req_model, until=args.until)
+                    reasons.append(f"marked quota exhausted: {marked['key']} until {marked['until']}")
+                except OSError as error:
+                    print(f"spawn.py: warning: could not save quota state: {error}", file=sys.stderr)
             agent = alt["agent"]
             model = alt.get("model")
             effort = alt.get("effort")

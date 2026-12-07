@@ -66,7 +66,7 @@ python3 ~/.agents/skills/jev/spawn.py \
 ```
 - `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and appends a `{"source": "spawn", ...}` entry to `decisions.jsonl` (recording `dispatchId`, `requested` vs `actual` agent/model, overflow/down `chain`, `use_alternate`, `override`/`user_said`, `reviews`, and `dry_run`). Pass `--reviews <dispatchId>` on review/check workers to link them to the reviewed work (logged only, no effect on routing).
 - If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
-- **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` to start `decision["alternate"]` (fails clearly if `alternate` is `null`). Use only after a subscription/quota limit, never for a launch error.
+- **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` (plus optional `--until "<time>"` from a `"try again at ..."` / `"resets ..."` message; default 5 h). It records the exhausted agent/model in `~/.local/state/jev/quota.json` and starts `decision["alternate"]` (fails clearly if `alternate` is `null`). Because the limit is saved across sessions, later calls automatically pick the next model in `agents.quota_chain` until reset — use `--use-alternate` once per quota hit, then run `spawn.py` normally for remaining tasks. Use only after a subscription/quota limit, never for a launch error.
 - **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --user-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
 - A `max_concurrent` cap on custom agents counts every live Claude session on that backend, however it was started, so never start such a session outside `spawn.py`, and close finished custom-agent terminals (below) or they keep occupying a slot.
 
@@ -111,7 +111,11 @@ Never give a finished terminal worker a new, unrelated task: its long context ma
 (an error that says so, such as a usage limit or "try again at ..."). Then start the same brief on `alternate` and tell the user once.
 It is `null` when the user's rules forbid it (a review, a topic like security, an agent the user asked for) or when no agent settings exist. Then report the limit instead.
 Use `alternate` only after a quota stop, never for a launch error. A quota stop does not count as a task failure: do not route again or set `attempt`/`prev_tier`.
-After one quota stop, keep sending that agent's tasks to the `alternate` for the rest of the session.
+After one quota stop, record it so later waves and new sessions skip the exhausted model until reset:
+- In Orca: `spawn.py ... --use-alternate [--until "<time>"]` records it automatically on the first retry.
+- Outside `spawn.py` (for example when a Claude Code Agent tool subagent hits a quota limit inside a session): run
+  `python3 ~/.agents/skills/jev/route.py --mark-exhausted <agent> <model> [--until "<time>"]`
+  (e.g. `route.py --mark-exhausted claude fable --until "3pm"`; omits `--until` for a 5 h default), then re-route. When `agents.quota_chain` is configured for that model, `route.py` immediately selects the next non-exhausted model in the chain until the recorded reset time passes. Use `--quota-status` to inspect active limits or `--clear-exhausted <agent> [model]|all` to clear them.
 
 **second_opinion** is an optional post-work read-only review from another model family (configured in `agents.second_opinion`, off by default), emitted on hard or risky tasks (for example final tier 3 or `risky >= 0.7`):
 - It runs **in addition to** the normal Claude review (`claude_only` kinds stay Claude). Never skip or replace the Claude review with it.

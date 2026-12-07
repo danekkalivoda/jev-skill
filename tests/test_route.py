@@ -16,7 +16,8 @@ from unittest import mock
 from pathlib import Path
 
 EMPTY = tempfile.mkdtemp()
-os.environ.update({"HOME": EMPTY, "XDG_CONFIG_HOME": EMPTY, "JEV_PROVIDER": "typesafe", "JEV_LOG": os.path.join(EMPTY, "log.jsonl")})
+os.environ.update({"HOME": EMPTY, "XDG_CONFIG_HOME": EMPTY, "JEV_PROVIDER": "typesafe",
+                   "JEV_LOG": os.path.join(EMPTY, "log.jsonl"), "JEV_QUOTA_STATE": os.path.join(EMPTY, "quota.json")})
 os.environ.pop("JEV_SETTINGS", None)
 os.chdir(EMPTY)  # no .jev.json above the working directory
 
@@ -897,6 +898,158 @@ class ProviderFallback(unittest.TestCase):
         self.assertEqual(local["fallback_provider"], "typesafe")
         self.assertLessEqual(local["connect_timeout_seconds"], 2)
         self.assertLess(local["policy"]["timeout_seconds"], 15)
+
+
+class QuotaChain(unittest.TestCase):
+    FABLE_CHAIN = {
+        "agents": {
+            "default": "claude",
+            "tiers": {"0": "claude", "1": "claude", "2": "claude", "3": "claude"},
+            "fallback": False,
+            "quota_chain": {
+                "claude:fable": [
+                    {"agent": "antigravity", "model": "gemini-4-carbon-high"},
+                    {"agent": "claude", "model": "opus"},
+                ]
+            },
+        }
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state_file = Path(tmp.name) / "quota.json"
+        patcher = mock.patch.dict(os.environ, {"JEV_QUOTA_STATE": str(self.state_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def decide_frontier(self, settings=None, task=None):
+        with with_agents(settings or self.FABLE_CHAIN):
+            return route.decide({"id": "t", **(task or {})}, answers(FRONTIER), None)
+
+    def test_settings_parse_merge_disable_and_warn(self):
+        _, _, agents, warnings = load_settings(self.FABLE_CHAIN)
+        self.assertEqual(warnings, [])
+        self.assertEqual(agents["quota_chain"]["claude:fable"], [
+            {"agent": "antigravity", "model": "gemini-4-carbon-high", "effort": None},
+            {"agent": "claude", "model": "opus", "effort": None},
+        ])
+        with with_agents(self.FABLE_CHAIN):
+            self.assertIn("quota_chain", route.agents_summary())
+        with with_agents(DAN):
+            self.assertNotIn("quota_chain", route.agents_summary())
+
+        # Project .jev.json can disable quota_chain with false or per key with []
+        _, _, disabled, warnings = load_settings(self.FABLE_CHAIN, {"agents": {"quota_chain": False}})
+        self.assertEqual((disabled["quota_chain"], warnings), ({}, []))
+        _, _, cleared, warnings = load_settings(self.FABLE_CHAIN, {"agents": {"quota_chain": {"claude:fable": []}}})
+        self.assertEqual((cleared["quota_chain"], warnings), ({}, []))
+
+        # Bad entries warn and are skipped without breaking routing
+        bad = {"agents": {"quota_chain": {
+            "bogus:x": [{"agent": "claude", "model": "opus"}],
+            "claude:": [{"agent": "claude", "model": "opus"}],
+            "claude:fable": [{"agent": "claude", "model": "sol"}, {"agent": "claude", "model": "opus"}],
+            "claude": "not-a-list",
+        }}}
+        _, _, parsed, warnings = load_settings(bad)
+        text = "\n".join(warnings)
+        for needle in ("bogus", "empty model", "sol", "list of agent specs"):
+            self.assertIn(needle, text)
+        self.assertEqual(parsed["quota_chain"], {"claude:fable": [{"agent": "claude", "model": "opus", "effort": None}]})
+
+    def test_chain_steps_fable_to_carbon_to_opus_and_returns_after_expiry(self):
+        # 1. Nothing exhausted -> Fable, with Carbon as alternate (even with fallback: false)
+        d0 = self.decide_frontier()
+        self.assertEqual((d0["tier"], d0["agent"], d0["model"]), (3, "claude", "fable"))
+        self.assertEqual(d0["alternate"], {"agent": "antigravity", "model": "gemini-4-carbon-high", "effort": None})
+
+        # 2. Fable exhausted -> Carbon, with Opus as alternate
+        route.mark_exhausted("claude", "fable", until="5h")
+        d1 = self.decide_frontier()
+        self.assertEqual((d1["tier"], d1["agent"], d1["model"]), (3, "antigravity", "gemini-4-carbon-high"))
+        self.assertEqual(d1["alternate"], {"agent": "claude", "model": "opus", "effort": None})
+        self.assertTrue(any("quota exhausted: claude (fable)" in r for r in d1["reasons"]))
+
+        # 3. Fable + Carbon exhausted -> Opus, no alternate left (fallback: false)
+        route.mark_exhausted("antigravity", "gemini-4-carbon-high", until="5h")
+        d2 = self.decide_frontier()
+        self.assertEqual((d2["tier"], d2["agent"], d2["model"]), (3, "claude", "opus"))
+        self.assertIsNone(d2["alternate"])
+        self.assertTrue(any("quota exhausted: antigravity (gemini-4-carbon-high)" in r for r in d2["reasons"]))
+
+        # 4. After Fable's limit expires -> back to Fable (Carbon still exhausted, so alternate skips to Opus)
+        route.mark_exhausted("claude", "fable", until="2020-01-01T00:00:00+00:00")
+        d3 = self.decide_frontier()
+        self.assertEqual((d3["tier"], d3["agent"], d3["model"]), (3, "claude", "fable"))
+        self.assertEqual(d3["alternate"], {"agent": "claude", "model": "opus", "effort": None})
+
+    def test_all_candidates_exhausted_warns_and_keeps_primary(self):
+        route.mark_exhausted("claude", "fable", until="5h")
+        route.mark_exhausted("antigravity", "gemini-4-carbon-high", until="5h")
+        route.mark_exhausted("claude", "opus", until="5h")
+        d = self.decide_frontier()
+        self.assertEqual((d["agent"], d["model"], d["alternate"]), ("claude", "fable", None))
+        self.assertTrue(any("all quota_chain candidates exhausted" in r for r in d["reasons"]))
+
+    def test_claude_only_review_still_uses_quota_chain_when_fable_exhausted(self):
+        route.mark_exhausted("claude", "fable", until="5h")
+        d = self.decide_frontier(task={"kind": "review"})
+        self.assertEqual((d["agent"], d["model"]), ("antigravity", "gemini-4-carbon-high"))
+        self.assertEqual(d["alternate"], {"agent": "claude", "model": "opus", "effort": None})
+
+    def test_unconfigured_quota_chain_is_noop_even_with_state(self):
+        route.mark_exhausted("claude", "fable", until="5h")
+        d = route.decide({"id": "t"}, answers(FRONTIER), None)
+        self.assertEqual((d["agent"], d["model"], d["alternate"]), ("claude", "fable", None))
+
+    def test_agent_wide_mark_and_agent_keyed_chain(self):
+        settings = {"agents": {"default": "claude", "fallback": False,
+                               "quota_chain": {"claude": [{"agent": "antigravity", "model": "gemini-4-neon-high"}]}}}
+        route.mark_exhausted("claude", None, until="5h")
+        d = self.decide_frontier(settings)
+        self.assertEqual((d["agent"], d["model"]), ("antigravity", "gemini-4-neon-high"))
+
+    def test_parse_until_formats(self):
+        from datetime import datetime, timezone
+        # Fixed reference: 2026-12-05 10:00:00 UTC (11:00 Europe/Prague)
+        now = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(route.parse_until(None, now=now), now + 5 * 3600)
+        self.assertEqual(route.parse_until("5h", now=now), now + 5 * 3600)
+        self.assertEqual(route.parse_until("2h30m", now=now), now + 9000)
+        self.assertEqual(route.parse_until("2026-12-05T15:30:00Z", now=now),
+                         datetime(2026, 12, 5, 15, 30, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(route.parse_until("2026-12-05T15:30:00+01:00", now=now),
+                         datetime(2026, 12, 5, 14, 30, 0, tzinfo=timezone.utc).timestamp())
+        # 3pm Europe/Prague = 14:00 UTC (same day, since now is 10:00 UTC)
+        self.assertEqual(route.parse_until("You've hit your limit · resets 3pm (Europe/Prague)", now=now),
+                         datetime(2026, 12, 5, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        # 9am UTC is before 10:00 UTC, so it rolls over to the next day
+        self.assertEqual(route.parse_until("try again at 9am (UTC)", now=now),
+                         datetime(2026, 12, 6, 9, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(route.parse_until("resets Dec 6 at 2:30pm (UTC)", now=now),
+                         datetime(2026, 12, 6, 14, 30, 0, tzinfo=timezone.utc).timestamp())
+        with self.assertRaises(ValueError):
+            route.parse_until("sometime later", now=now)
+
+    def test_cli_mark_status_and_clear_exhausted(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(route.main(["--mark-exhausted", "claude", "fable", "--until", "3h"]), 0)
+        marked = json.loads(out.getvalue())
+        self.assertEqual((marked["key"], marked["agent"], marked["model"]), ("claude:fable", "claude", "fable"))
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(route.main(["--quota-status"]), 0)
+        status = json.loads(out.getvalue())
+        self.assertIn("claude:fable", status["exhausted"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(route.main(["--clear-exhausted", "claude", "fable"]), 0)
+        cleared = json.loads(out.getvalue())
+        self.assertEqual((cleared["removed"], cleared["remaining"]), (["claude:fable"], []))
 
 
 if __name__ == "__main__":
