@@ -1,6 +1,6 @@
 ---
 name: jev
-description: Orchestrator mode with model routing by TypeSafe Jev. The main agent stops doing the work itself and becomes a dispatcher - it splits the job into tasks, asks Jev (via route.py) how hard each task is, and spawns each subagent on the cheapest model that can do it (Claude Haiku/Sonnet/Opus/Fable, Codex Luna/Sol/Astra, Gemini Neon through Antigravity). Use on /jev or $jev, or when the user asks to orchestrate work through subagents with cost-aware model choice.
+description: "Orchestrate work through subagents with cost-aware model routing via route.py and spawn.py (Claude, Codex, Gemini, Studio). Use on /jev, $jev, or when dispatching tasks to subagents."
 ---
 
 # Jev orchestrator
@@ -64,7 +64,7 @@ python3 ~/.agents/skills/jev/spawn.py \
   [--item <n>] [--kind review|check|critic|advisor] [--read-only] [--browser] \
   [--reviews <dispatchId>] [--min-tier N --min-tier-reason "<reason>"] [--on <server>] [--dry-run]
 ```
-- `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and appends a `{"source": "spawn", ...}` entry to `decisions.jsonl` (recording `dispatchId`, `requested` vs `actual` agent/model, overflow/down `chain`, `use_alternate`, `override`/`user_said`, `reviews`, and `dry_run`). Pass `--reviews <dispatchId>` on review/check workers to link them to the reviewed work (logged only, no effect on routing).
+- `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and appends a `{"source": "spawn", ...}` entry to `decisions.jsonl` (recording `dispatchId`, `requested` vs `actual` agent/model, overflow/down `chain`, `use_alternate`, `override`/`user_said`, `reviews`, and `dry_run`). Pass `--reviews <dispatchId>` on review/check workers to link them to the reviewed work. It is always logged. When the user set `agents.cross_vendor_review`, it also picks a reviewer from another vendor than the author (`reasons` says which and why), so always pass it on a review. In `route.py` input the same field is `"reviews": "<dispatchId>"`.
 - If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
 - **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` (plus optional `--until "<time>"` from a `"try again at ..."` / `"resets ..."` message; default 5 h). It records the exhausted agent/model in `~/.local/state/jev/quota.json` and starts `decision["alternate"]` (fails clearly if `alternate` is `null`). Because the limit is saved across sessions, later calls automatically pick the next model in `agents.quota_chain` until reset — use `--use-alternate` once per quota hit, then run `spawn.py` normally for remaining tasks. Use only after a subscription/quota limit, never for a launch error.
 - **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --user-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
@@ -74,7 +74,7 @@ python3 ~/.agents/skills/jev/spawn.py \
 Without agent settings or an explicit request the default is `claude`. Do not choose the agent yourself.
 Tell `route.py` / `spawn.py` what the task is, so the user's rules can apply: `"kind": "review"` (also `check`, `critic`, `advisor`) for a task that judges someone's work,
 `"read_only": true` (`--read-only`) for a task that changes no files, and `"browser": true` (`--browser`) for a task whose DONE WHEN needs verification in a browser
-(Aside, real clicks or drags, screenshots that must be read). A `browser` task always runs on Claude; custom and local agents get stuck on browser work.
+(Aside, real clicks or drags, screenshots that must be read). A `browser` task stays on Claude by default (`agents.claude_only.browser`), or skips custom agents with `"browser": false` via their `when_down` target.
 When a task both writes code and needs browser verification, split it: the code task (no flag, may go to a cheap agent) and a separate
 browser-verification task with `--browser` / `"browser": true`.
 
@@ -139,6 +139,8 @@ After one quota stop, record it so later waves and new sessions skip the exhaust
   A weighted topic (for example `security`) gets its own Jev question; the score is in `topics`, and a match blocks the drops (weight 1),
   raises the task to tier 2 (weight 2), also to tier 3 when Jev gives tier 3 a real share (weight 3), or always to tier 3 (weight 4).
   The `agents` section of the settings picks the agent per tier, with exceptions, after the tier is final.
+  For example, `"agents": {"exclude_vendors": {"security": ["openai"]}}` excludes OpenAI for an active security topic, including alternatives and second opinions. A project can clear a topic's list with `[]`.
+  Linked reviews inherit matched topics for exclusions only. A missing score without an inherited match leaves that rule inactive with a warning. An explicit task agent or a lack of allowed replacements can keep an excluded pick with a warning.
   The output field `settings` shows what was applied. If `settings.warnings` is not empty, tell the user once. Do not edit the settings yourself.
 - If Jev is unreachable, `route.py` returns `"source": "fallback"` and tier 1 for everything. Tell the user once and continue.
 
@@ -158,13 +160,13 @@ If you notice you are doing a task's real work, stop and delegate it.
 ## Files
 
 - `route.py` - calls Jev, applies policy, prints decisions, appends to `~/.local/state/jev/decisions.jsonl`.
-  The user's `JEV_PROVIDER` setting decides who serves the judgment model (`typesafe` by default, `openrouter`, or `local`);
+  The user's `JEV_PROVIDER` setting decides who serves the judgment model (`typesafe` by default, `openrouter`, `local`, or `clef`);
   the output field `provider` names it. Do not change the provider yourself. With `local` the low-confidence drop is off.
 - `models.json` - tier to model table and policy numbers (coverage 0.8, risky floor, thresholds).
   Models are named by family only, never by version:
   Claude aliases (`haiku`, `sonnet`, `opus`, `fable`) always mean the newest version,
   and Codex families (`luna`, `sol`, `astra`) resolve to the newest listed `gpt-N-<family>` in `~/.codex/models_cache.json`.
-  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-carbon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`.
+  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-carbon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`, and `agents.topics` can map individual active weighted topics to their own agent/model/effort spec (applied after explicit `agent` and `claude_only` rules).
   Use the model `route.py` prints; do not substitute a version you remember. For custom agents, the configured `launch` selects the model.
 
 ## Configure for your subscriptions

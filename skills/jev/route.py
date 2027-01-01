@@ -4,7 +4,8 @@
 Input (stdin, JSON):
   {"tasks": [{"id": "a", "brief": "English task description", "attempt": 0, "prev_tier": null,
               "min_tier": null, "min_tier_reason": null, "max_tier": null, "max_tier_reason": null,
-              "kind": null, "read_only": false, "browser": false, "agent": null, "agent_reason": null}]}
+              "kind": null, "read_only": false, "browser": false, "agent": null, "agent_reason": null,
+              "reviews": null}]}
 All fields except id and brief are optional. prev_tier (0-3) is the tier that failed: a retry then goes to at least
 prev_tier + 1. max_tier (0-3) caps the result when the user asked for a cheaper model; it wins over min_tier.
 Output (stdout, JSON): one decision per task, with the model to use in Claude Code and in Codex,
@@ -13,7 +14,7 @@ plus "agent" (claude, codex, antigravity or a custom name), "model", "effort" an
 plus "skill_hint": {"name", "confidence"} naming an installed skill the sub-agent could load, or null.
 
 Jev only judges the task. Code owns the policy: coverage threshold, floors, retries, model table.
-JEV_PROVIDER picks who serves the judgment model: typesafe (default), openrouter, or local (see models.json).
+JEV_PROVIDER picks who serves the judgment model: typesafe (default), openrouter, local, or clef (see models.json).
 A provider with "fallback_provider" (local) is checked for reachability first; if it is down or fails and the
 fallback has its key, the whole wave is asked there instead, and the output names the provider actually used.
 User settings (~/.config/jev/settings.json, .jev.json) can add a quality level and weighted topics; see README.
@@ -28,12 +29,14 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -59,17 +62,34 @@ def load_setting(name: str) -> str | None:
     return None
 
 
-AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "fallback", "custom", "second_opinion", "quota_chain"}
+def load_key(name: str) -> str | None:
+    """Read a provider API key from `name`, or from the file path in `<name>_FILE`."""
+    value = load_setting(name)
+    if value:
+        return value
+    key_file = load_setting(f"{name}_FILE")
+    if key_file:
+        try:
+            text = Path(key_file).expanduser().read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            return None
+    return None
+
+
+AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "topics", "fallback", "custom", "second_opinion", "quota_chain", "allow_nested_workers", "cross_vendor_review", "exclude_vendors"}
 AGENT_SPEC_KEYS = {"agent", "model", "effort"}
 BUILTIN_AGENTS = ("claude", "codex", "antigravity")
-CUSTOM_AGENT_KEYS = {"launch", "model", "health_url", "max_concurrent", "overflow", "when_down"}
+CUSTOM_AGENT_KEYS = {"launch", "model", "health_url", "max_concurrent", "overflow", "when_down", "browser", "vendor"}
 DEFAULT_QUOTA_TTL_SECONDS = 5 * 3600
+DEFAULT_CUSTOM_VENDOR = "local"
 
 
 def merge_agents(base: dict, new: dict) -> None:
-    """Merge one settings file's `agents` into the earlier ones: tiers/quota_chain per key, lists and scalars replaced."""
+    """Merge agent mappings per key, replacing lists and scalars."""
     for key, value in new.items():
-        if key in ("tiers", "quota_chain") and isinstance(value, dict) and isinstance(base.get(key), dict):
+        if key in ("tiers", "topics", "quota_chain", "exclude_vendors") and isinstance(value, dict) and isinstance(base.get(key), dict):
             base[key].update(value)
         elif (key in ("read_only", "claude_only") and isinstance(value, dict) and isinstance(base.get(key), dict)
               and (key == "claude_only" or not AGENT_SPEC_KEYS.intersection(value.keys() | base[key].keys()))):
@@ -95,7 +115,7 @@ def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
         spec = custom[name] = {"launch": command}
         for key in value.keys() - CUSTOM_AGENT_KEYS:
             warnings.append(f"{label}: unknown key {key}")
-        for key in ("model", "health_url"):
+        for key in ("model", "health_url", "vendor"):
             if key not in value:
                 continue
             field = value[key]
@@ -118,6 +138,11 @@ def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
                 spec["max_concurrent"] = cap
             else:
                 warnings.append(f"{label}: max_concurrent must be a positive integer")
+        if "browser" in value:
+            if isinstance(value["browser"], bool):
+                spec["browser"] = value["browser"]
+            else:
+                warnings.append(f"{label}: browser must be true or false")
 
     names = (*BUILTIN_AGENTS, *custom)
     for link in ("when_down", "overflow"):
@@ -292,12 +317,142 @@ def parse_quota_chain(raw: object, default_agent: str, names: tuple[str, ...], w
     return chains
 
 
+def known_vendors(custom: dict) -> set[str]:
+    return {*CONFIG["agents"]["vendors"]["agents"].values(), DEFAULT_CUSTOM_VENDOR,
+            *(spec["vendor"].strip().lower() for spec in custom.values() if "vendor" in spec)}
+
+
+def vendor_of(agent: str, model: str | None, custom: dict | None = None) -> str:
+    """Resolve the vendor by custom override, model prefix, then agent name."""
+    backend = (AGENTS["custom"] if custom is None else custom).get(agent, {})
+    if vendor := backend.get("vendor"):
+        return vendor.strip().lower()
+    vendors = CONFIG["agents"]["vendors"]
+    for prefix, name in vendors["model_prefixes"].items():
+        if model and model.startswith(prefix):
+            return name
+    return vendors["agents"].get(agent, DEFAULT_CUSTOM_VENDOR)
+
+
+def is_excluded(agent_name: str, model_name: str | None, excluded_vendors: set[str], custom: dict | None = None) -> bool:
+    """Check all possible fallback destinations, including mixed when_down/overflow cycles."""
+    if not excluded_vendors:
+        return False
+    custom = AGENTS["custom"] if custom is None else custom
+    pending = [(agent_name, model_name)]
+    seen = set()
+    while pending:
+        name, model = pending.pop()
+        backend = custom.get(name, {})
+        if vendor_of(name, model or backend.get("model"), custom) in excluded_vendors:
+            return True
+        if name in custom and name not in seen:
+            seen.add(name)
+            # Remote terminals use when_down, then overflow, then Claude. Health/browser skips default to Claude.
+            if "when_down" in backend or "overflow" not in backend or backend.get("health_url") or backend.get("browser") is False:
+                pending.append((backend.get("when_down", "claude"), None))
+            if "overflow" in backend or "max_concurrent" in backend:
+                pending.append((backend.get("overflow", "claude"), None))
+    return False
+
+
+def parse_exclude_vendors(raw: object, topics: dict, agents: dict, warnings: list[str]) -> dict:
+    if not isinstance(raw, dict):
+        warnings.append("agents.exclude_vendors must be an object")
+        return {}
+    custom = agents["custom"]
+    known = known_vendors(custom)
+    exclusions = {}
+    for topic, values in raw.items():
+        label = f"agents.exclude_vendors.{topic}"
+        if not isinstance(values, list):
+            warnings.append(f"{label} must be a list of vendors")
+            continue
+        if not values:
+            continue
+        if topic not in topics:
+            warnings.append(f"{label}: topic is not active (no weight above 0)")
+            continue
+        vendors = set()
+        for value in values:
+            if isinstance(value, str) and value.strip().lower() in known:
+                vendors.add(value.strip().lower())
+            else:
+                warnings.append(f"{label}: unknown vendor {value!r} (use {', '.join(sorted(known))})")
+        if vendors:
+            exclusions[topic] = sorted(vendors)
+            spec = agents["topics"].get(topic)
+            if spec and is_excluded(spec["agent"], spec.get("model"), vendors, custom):
+                warnings.append(f"agents.topics.{topic} can route to a vendor excluded by {label}")
+    return exclusions
+
+
+def parse_cross_vendor_review(raw: object, custom: dict, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict | None:
+    """Optional reviewers from another vendor than the author: {"order": [spec, ...], "by_author": {"google": [spec, ...]}}."""
+    if raw is None or raw is False:
+        return None
+    label = "agents.cross_vendor_review"
+    if not isinstance(raw, dict):
+        warnings.append(f"{label} must be an object or false")
+        return None
+    for key in raw.keys() - {"order", "by_author"}:
+        warnings.append(f"{label}: unknown key {key}")
+
+    def parse_list(value: object, where: str) -> list[dict] | None:
+        if not isinstance(value, list):
+            warnings.append(f"{where} must be a list of agent specs")
+            return None
+        specs = [spec for idx, item in enumerate(value) if (spec := parse_agent_spec(item, f"{where}[{idx}]", default_agent, names, warnings))]
+        # An empty list is a choice (no cross-vendor review for this author); a list of only bad entries is a mistake.
+        return specs if specs or not value else None
+
+    order = parse_list(raw.get("order", []), f"{label}.order") or []
+    raw_by_author = raw.get("by_author", {})
+    if not isinstance(raw_by_author, dict):
+        warnings.append(f"{label}.by_author must be an object")
+        raw_by_author = {}
+    vendors = known_vendors(custom)
+    by_author: dict[str, list[dict]] = {}
+    for key, value in raw_by_author.items():
+        vendor = key.strip().lower()
+        if vendor not in vendors:
+            warnings.append(f"{label}.by_author: unknown vendor {key!r} (use {', '.join(sorted(vendors))})")
+        elif (specs := parse_list(value, f"{label}.by_author.{key}")) is not None:
+            by_author[vendor] = specs
+    if not order and not any(by_author.values()):
+        warnings.append(f"{label} must list at least one reviewer in order or by_author")
+        return None
+    return {"order": order, "by_author": by_author}
+
+
+def parse_agent_topics(raw: object, topics: dict, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict[str, dict]:
+    """Optional per-topic agent routing: {"visual": "codex" | {"agent", "model", "effort"}}."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        warnings.append("agents.topics must be an object")
+        return {}
+    routed: dict[str, dict] = {}
+    for name, value in raw.items():
+        if value is None:
+            continue
+        if not isinstance(name, str) or not name.strip():
+            warnings.append("agents.topics: empty topic name")
+            continue
+        spec = parse_agent_spec(value, f"agents.topics.{name}", default_agent, names, warnings)
+        if spec:
+            routed[name] = spec
+        if name not in topics:
+            warnings.append(f"agents.topics: topic {name} is not active (no weight above 0), so it cannot be checked")
+    return routed
+
+
 def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
     """Validate the merged `agents` settings. A bad value is dropped with a warning; no section means unconfigured."""
     agents = {"configured": False, "default": "claude", "tiers": {}, "read_only_tiers": {}, "claude_only_topics": [],
               "claude_only_kinds": list(CONFIG["agents"]["claude_only_kinds"]), "claude_only_min_tier": None,
-              "claude_only_browser": True, "claude_only_agent": None, "fallback": True, "custom": {}, "second_opinion": None,
-              "quota_chain": {}}
+              "claude_only_browser": True, "claude_only_agent": None, "topics": {}, "fallback": True, "custom": {},
+              "second_opinion": None, "quota_chain": {}, "allow_nested_workers": True, "cross_vendor_review": None, "exclude_vendors": {}}
     if not raw:
         return agents
     agents["configured"] = True
@@ -349,6 +504,10 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
                 warnings.append(f"agents.claude_only.topics: topic {name} is not active (no weight above 0), so it cannot be checked")
     else:
         warnings.append("agents.claude_only must be an object")
+    if "topics" in raw:
+        agents["topics"] = parse_agent_topics(raw["topics"], topics, default_agent, names, warnings)
+    if "exclude_vendors" in raw:
+        agents["exclude_vendors"] = parse_exclude_vendors(raw["exclude_vendors"], topics, agents, warnings)
     if "fallback" in raw:
         if isinstance(raw["fallback"], bool):
             agents["fallback"] = raw["fallback"]
@@ -360,6 +519,13 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
         agents["second_opinion"] = parse_second_opinion(raw["second_opinion"], default_agent, names, warnings)
     if "quota_chain" in raw:
         agents["quota_chain"] = parse_quota_chain(raw["quota_chain"], default_agent, names, warnings)
+    if "cross_vendor_review" in raw:
+        agents["cross_vendor_review"] = parse_cross_vendor_review(raw["cross_vendor_review"], agents["custom"], default_agent, names, warnings)
+    if "allow_nested_workers" in raw:
+        if isinstance(raw["allow_nested_workers"], bool):
+            agents["allow_nested_workers"] = raw["allow_nested_workers"]
+        else:
+            warnings.append("agents.allow_nested_workers must be true or false")
     return agents
 
 
@@ -471,10 +637,14 @@ def endpoint() -> tuple[str, dict, str]:
     if not url:
         raise RuntimeError(f"{PROVIDER['url_env']} not found in env or shell profile")
     if "key_env" in PROVIDER:
-        key = load_setting(PROVIDER["key_env"])
+        key = load_key(PROVIDER["key_env"])
         if not key:
             raise RuntimeError(f"{PROVIDER['key_env']} not found in env or shell profile")
         headers["Authorization"] = f"Bearer {key}"
+    elif "key_env_optional" in PROVIDER:
+        opt_key = load_key(PROVIDER["key_env_optional"])
+        if opt_key:
+            headers["Authorization"] = f"Bearer {opt_key}"
     return url, headers, PROVIDER["model"]
 
 
@@ -488,15 +658,29 @@ def reachable(url: str, timeout: float) -> bool:
         return False
 
 
-def fallback_name() -> str | None:
-    """Name of the active provider's fallback, only when that provider is set up (its key is available)."""
-    name = (PROVIDER or {}).get("fallback_provider")
-    other = CONFIG["providers"].get(name or "")
-    if other is None or name == PROVIDER_NAME:
-        return None
-    if "key_env" in other and not load_setting(other["key_env"]):
-        return None
-    return name
+def provider_is_configured(provider: dict) -> bool:
+    """Whether `provider` has a URL (or url_env set) and any required key_env set."""
+    if not (provider.get("url") or (provider.get("url_env") and load_setting(provider["url_env"]))):
+        return False
+    if "key_env" in provider and not load_key(provider["key_env"]):
+        return False
+    return True
+
+
+def fallback_name(seen: set[str] | None = None) -> str | None:
+    """First configured provider along fallback_provider chain, preventing cycles."""
+    visited = set(seen or ()) | {PROVIDER_NAME}
+    cur = PROVIDER
+    while cur:
+        name = cur.get("fallback_provider")
+        other = CONFIG["providers"].get(name or "")
+        if other is None or name in visited:
+            return None
+        visited.add(name)
+        if provider_is_configured(other):
+            return name
+        cur = other
+    return None
 
 
 def latest_codex_model(family: str) -> str:
@@ -559,8 +743,21 @@ def ask_jev(tasks: list[dict]) -> dict:
     questions: dict = {}
     for task in tasks:
         questions.update(questions_for(task))
+    joint_criteria = None
+    if (PROVIDER or {}).get("joint_skill_hint") and not (PROVIDER or {}).get("one_question_per_request"):
+        joint_criteria = skill_criteria_for_provider()
+        if joint_criteria is not None:
+            for task in tasks:
+                questions[f"skill:{task['id']}"] = {
+                    "type": "choice",
+                    "instructions": {"task": task["brief"], "question": SKILL_QUESTION},
+                    "criteria": joint_criteria,
+                }
     if not PROVIDER.get("one_question_per_request"):
-        return post_questions(target, questions)
+        response = post_questions(target, questions)
+        if joint_criteria is not None:
+            response["skill_criteria"] = joint_criteria
+        return response
     # Some servers put all questions of a request into one prompt, so the answers sway each other and a big wave
     # overflows the context. One question per request keeps each rating independent of the rest of the wave.
     answers: dict = {}
@@ -666,6 +863,29 @@ def short_description(text: str, limit: int = 600) -> str:
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "..."
 
 
+def skill_criteria_for_provider() -> dict[str, str] | None:
+    skills = installed_skills()
+    # Some providers cap the number of choices; the hint is optional, so it is skipped rather than cut down.
+    if not skills or len(skills) >= PROVIDER.get("max_choices", 255):
+        return None
+    criteria = {name: short_description(text) or "(no description)" for name, text in sorted(skills.items())}
+    criteria[SKILL_NONE] = SKILL_NONE_DESC
+    return criteria
+
+
+def parse_skill_answer(answer: dict | None, criteria: dict[str, str]) -> dict | None:
+    if not isinstance(answer, dict):
+        return None
+    name = answer.get("choice")
+    try:
+        confidence = round(float(answer["confidence"]), 2)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if name == SKILL_NONE or name not in criteria or confidence < POLICY["skill_hint_confidence"]:
+        return None
+    return {"name": name, "confidence": confidence}
+
+
 def ask_skill_hint(target: tuple[str, dict, str], brief: str, criteria: dict[str, str], deadline: float) -> dict | None:
     """One Choice question per task. Best effort: one retry at most, never past the deadline, any error gives None."""
     try:
@@ -691,10 +911,7 @@ def ask_skill_hint(target: tuple[str, dict, str], brief: str, criteria: dict[str
                 pass
         else:
             return None
-        name, confidence = answer["choice"], round(float(answer["confidence"]), 2)
-        if name == SKILL_NONE or name not in criteria or confidence < POLICY["skill_hint_confidence"]:
-            return None
-        return {"name": name, "confidence": confidence}
+        return parse_skill_answer(answer, criteria)
     except Exception:
         return None
 
@@ -727,8 +944,11 @@ def backend_is_up(health_url: str) -> bool:
         if url.query:
             target += "?" + url.query
         connection.request("GET", target)
-        with connection.getresponse():
-            return True  # An HTTP error such as 401 still proves the backend is listening.
+        response = connection.getresponse()
+        with response:
+            # A 4xx such as 401 still proves the backend is listening; a 5xx means a proxy
+            # answered for a dead backend (502/503/504), so the backend is not usable.
+            return response.status < 500
     except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
@@ -912,7 +1132,65 @@ def claude_only_kind(task: dict) -> str | None:
     return next((name for name in AGENTS["claude_only_kinds"] if name in words), None)
 
 
-def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -> dict:
+def find_author(dispatch_id: str) -> dict | None:
+    """Agent and model that really ran `dispatch_id`, from the entries spawn.py logs. Never raises.
+
+    Other processes may be appending meanwhile, so a half-written or damaged line is skipped like any other line."""
+    needle, author = dispatch_id.encode(), None
+    try:
+        with LOG.open("rb") as log:
+            for line in log:
+                if needle not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("source") != "spawn" or entry.get("dispatchId") != dispatch_id:
+                    continue
+                actual = entry.get("actual")
+                if isinstance(actual, dict) and isinstance(actual.get("agent"), str) and actual["agent"]:
+                    model = actual.get("model")
+                    author = {"agent": actual["agent"], "model": model if isinstance(model, str) else None}
+                    if isinstance(entry.get("topics"), list):
+                        author["topics"] = [name for name in entry["topics"] if isinstance(name, str)]
+    except OSError:
+        return None
+    return author
+
+
+def resolve_review_author(dispatch_id: str) -> tuple[str, dict] | None:
+    """Find a logged author, following Orca's dispatch ancestry only on a log miss."""
+    if (author := find_author(dispatch_id)) is not None:
+        return dispatch_id, author
+
+    seen = {dispatch_id}
+    try:
+        db_path = Path(os.environ.get("JEV_ORCA_DB") or Path.home() / "Library/Application Support/orca/orchestration.db")
+        db_uri = db_path.expanduser().absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=0.1)) as db:
+            for _ in range(20):
+                row = db.execute(
+                    "SELECT retry_of_dispatch_id, follow_up_of_dispatch_id FROM dispatch_contexts WHERE id = ?",
+                    (dispatch_id,),
+                ).fetchone()
+                if row is None:
+                    break
+                retry_of, follow_up_of = row
+                parent = retry_of or follow_up_of
+                if not isinstance(parent, str) or not parent or parent in seen:
+                    break
+                if (author := find_author(parent)) is not None:
+                    return parent, author
+                seen.add(parent)
+                dispatch_id = parent
+    except (OSError, RuntimeError, sqlite3.Error):
+        return None
+    return None
+
+
+def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, resolved: tuple[str, dict] | None,
+                 matched_topics: set[str], excluded_vendors: set[str]) -> dict:
     """Which agent runs a task of this tier, with model and effort, and the other agent to use if its quota runs out.
 
     The tier is already final. An explicit agent, kind or topic can override the tier setting.
@@ -931,14 +1209,23 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
         return {**defaults["claude"], "alternate": None, "why": None, "warning": None, "notes": []}
 
     health_notes: list[str] = []
+    needs_browser = task.get("browser") is True
 
     def first_up(name: str, label: str = "agent") -> str:
-        """Follow when_down from `name` while its health check fails; built-in agents count as up."""
-        if os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1":
-            while (health_url := custom.get(name, {}).get("health_url")) and not backend_is_up(health_url):
-                next_name = custom[name].get("when_down", "claude")
+        """Follow when_down from `name` while it cannot handle browser tasks or its health check fails; built-in agents count as up."""
+        while name in custom:
+            backend = custom[name]
+            if needs_browser and backend.get("browser") is False:
+                next_name = backend.get("when_down", "claude")
+                prefix = f"{label} {name}" if label != "agent" else name
+                health_notes.append(f"{prefix}: no browser, using {next_name}")
+                name = next_name
+            elif os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and (health_url := backend.get("health_url")) and not backend_is_up(health_url):
+                next_name = backend.get("when_down", "claude")
                 health_notes.append(f"{label} {name} down: trying {next_name}")
                 name = next_name
+            else:
+                break
         return name
 
     def launch(spec: dict) -> dict:
@@ -964,6 +1251,15 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
         out["effort"] = spec.get("effort") or out["effort"]
         return out
 
+    def excluded(candidate: dict) -> bool:
+        return is_excluded(candidate["agent"], candidate.get("model"), excluded_vendors)
+
+    def resolve_candidate(cand_spec: dict, label: str = "quota_chain agent") -> dict:
+        cand_name = first_up(cand_spec["agent"], label)
+        if cand_name != cand_spec["agent"]:
+            cand_spec = {"agent": cand_name}
+        return launch(cand_spec)
+
     tiers = {**AGENTS["tiers"], **(AGENTS["read_only_tiers"] if task.get("read_only") is True else {})}
     default = AGENTS["default"]
     spec = tiers.get(tier, {"agent": default} if isinstance(default, str) else default)
@@ -988,27 +1284,26 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
         exception = f"topic {matched[0]} {topic_scores[matched[0]]} stays on {only_agent}"
     elif unknown:
         exception = f"topic {unknown[0]} unknown (no Jev answer): stays on {only_agent}"
+    topic_routes = AGENTS["topics"]
+    routed_topic = next((name for name, item in topic_routes.items()
+                         if (topic_scores or {}).get(name, 0) >= POLICY["topic_threshold"]
+                         and not (excluded_vendors and excluded(launch(item)))), None)
+    topic_spec = topic_routes[routed_topic] if routed_topic else None
     pinned = False
     if forced in agent_names:
         spec = spec if spec["agent"] == forced else {"agent": forced}
         why, pinned = f"asked for {forced}: {task.get('agent_reason') or 'no reason given'}", True
-        if forced != only_agent and exception:
-            warn = f"warning: task asked for {forced}, overriding claude_only ({exception.replace(f' stays on {only_agent}', '')})"
+        if exception:
+            if forced != only_agent:
+                warn = f"warning: task asked for {forced}, overriding claude_only ({exception.replace(f' stays on {only_agent}', '')})"
+        elif topic_spec and forced != topic_spec["agent"]:
+            warn = f"warning: task asked for {forced}, overriding agents.topics (topic {routed_topic} {topic_scores[routed_topic]})"
     elif exception:
         spec = only_spec if only_spec else (spec if spec["agent"] == "claude" else {"agent": "claude"})
         why, pinned = exception, True
-
-    name = first_up(spec["agent"])
-    if name != spec["agent"]:
-        spec = {"agent": name}
-    had_health_fallback = bool(health_notes)
-    chosen = launch(spec)
-
-    def resolve_candidate(cand_spec: dict) -> dict:
-        cand_name = first_up(cand_spec["agent"], "quota_chain agent")
-        if cand_name != cand_spec["agent"]:
-            cand_spec = {"agent": cand_name}
-        return launch(cand_spec)
+    elif topic_spec:
+        spec = topic_spec
+        why, pinned = f"topic {routed_topic} {topic_scores[routed_topic]} routed to {topic_spec['agent']}", True
 
     def quota_chain_for(agent_name: str, model_name: str | None) -> list[dict]:
         chains = AGENTS["quota_chain"]
@@ -1028,6 +1323,82 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
             return entry
         return exhausted.get(agent_name)
 
+    def cross_vendor_reviewers(dispatch_id: str) -> tuple[list[dict], str]:
+        """Up to two usable reviewers (the pick and its alternate) from another vendor than the author, and the reason."""
+        if resolved is None:
+            return [], f"cross-vendor review: author of {dispatch_id} not found in {LOG}, normal routing"
+        author_id, author = resolved
+        vendor = vendor_of(author["agent"], author["model"])
+        reviewed = dispatch_id if author_id == dispatch_id else f"{dispatch_id} (via {author_id})"
+        written_by = f"{reviewed} was written by {author['agent']} ({author['model']}, {vendor})"
+        setting = AGENTS["cross_vendor_review"]
+        listed = setting["by_author"].get(vendor, setting["order"])
+        if not listed:
+            return [], f"cross-vendor review: {written_by}, no reviewers set for {vendor}, normal routing"
+        exhausted = load_quota_state()
+        # The quota_chain of a listed reviewer is only a last resort, after the whole list.
+        replacements = [cand for item in listed for cand in quota_chain_for(item["agent"], launch(item).get("model"))]
+        found: list[dict] = []
+        for item in [*listed, *replacements]:
+            cand = launch(item)
+            cand_name, cand_model = cand["agent"], cand.get("model")
+            if excluded(cand) or vendor_of(cand_name, cand_model) == vendor or any((cand_name, cand_model) == (f["agent"], f.get("model")) for f in found):
+                continue
+            backend = custom.get(cand_name, {})
+            health_url = backend.get("health_url")
+            if (hit := exhausted_hit(cand_name, cand_model, exhausted)):
+                skipped = f"quota exhausted until {hit['until']}"
+            elif needs_browser and backend.get("browser") is False:
+                skipped = "no browser"
+            elif health_url and os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and not backend_is_up(health_url):
+                skipped = "down"
+            else:
+                found.append(cand)
+                if len(found) == 2:
+                    break
+                continue
+            if not found:
+                health_notes.append(f"cross-vendor review: {cand_name} ({cand_model}) skipped, {skipped}")
+        if not found:
+            return [], f"warning: cross-vendor review: {written_by}, no reviewer from another vendor is available, normal routing"
+        return found, f"cross-vendor review: {written_by}, reviewer is from {vendor_of(found[0]['agent'], found[0].get('model'))}"
+
+    reviews = task.get("reviews")
+    if AGENTS["cross_vendor_review"] and isinstance(reviews, str) and reviews.strip() and forced not in agent_names:
+        if needs_browser and AGENTS["claude_only_browser"]:
+            health_notes.append(f"cross-vendor review skipped: {exception}")
+        else:
+            found, reason = cross_vendor_reviewers(reviews.strip())
+            if found:
+                # Not the usual quota_chain or fallback: those could lead back to the author's vendor.
+                return {"effort": None, **found[0], "alternate": found[1] if len(found) > 1 else None,
+                        "why": reason, "warning": warn or None, "notes": health_notes}
+            health_notes.append(reason)
+
+    name = first_up(spec["agent"])
+    if name != spec["agent"]:
+        spec = {"agent": name}
+    had_health_fallback = bool(health_notes)
+    chosen = launch(spec)
+    if excluded(chosen):
+        if forced in agent_names:
+            health_notes.append(f"warning: explicitly requested {forced} can use an excluded vendor")
+        else:
+            replacement = None
+            for topic, item in topic_routes.items():
+                if topic in matched_topics:
+                    candidate = resolve_candidate(item, "topic agent")
+                    if not excluded(candidate):
+                        replacement = candidate
+                        break
+            if replacement is None:
+                replacement = next((item for item in defaults.values() if not excluded(item)), None)
+            if replacement is None:
+                health_notes.append(f"warning: no allowed vendor available, keeping {name}")
+            else:
+                why = f"agents.exclude_vendors redirected {name} to {replacement['agent']}"
+                chosen, name, pinned = replacement, replacement["agent"], True
+
     chain_alternate = None
     chain = quota_chain_for(chosen["agent"], chosen.get("model"))
     if chain:
@@ -1039,6 +1410,8 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
             switched = False
             for idx, cand_spec in enumerate(chain):
                 cand = resolve_candidate(cand_spec)
+                if excluded(cand):
+                    continue
                 if (cand_hit := exhausted_hit(cand["agent"], cand.get("model"), exhausted)):
                     health_notes.append(f"quota exhausted: {cand['agent']} ({cand.get('model')}) until {cand_hit['until']}")
                     continue
@@ -1050,12 +1423,13 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
                 break
             if not switched:
                 remaining = []
-                msg = f"warning: all quota_chain candidates exhausted for {orig_agent} ({orig_model})"
+                status = "exhausted or excluded" if excluded_vendors else "exhausted"
+                msg = f"warning: all quota_chain candidates {status} for {orig_agent} ({orig_model})"
                 warn = f"{warn}; {msg}" if warn else msg
         if forced not in agent_names:
             for cand_spec in remaining:
-                cand = launch(cand_spec)
-                if not exhausted_hit(cand["agent"], cand.get("model"), exhausted):
+                cand = resolve_candidate(cand_spec) if excluded_vendors else launch(cand_spec)
+                if not excluded(cand) and not exhausted_hit(cand["agent"], cand.get("model"), exhausted):
                     chain_alternate = cand
                     break
 
@@ -1069,10 +1443,12 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None) -
             target = fallback["agent"]
             if target != name and not (name == "claude" and "max_concurrent" in custom.get(target, {})):
                 alternate = launch(fallback)
+    if alternate and excluded(alternate):
+        alternate = None
     return {"effort": None, **chosen, "alternate": alternate, "why": why, "warning": warn or None, "notes": health_notes}
 
 
-def choose_second_opinion(task: dict, tier: int, risky: float | None) -> dict | None:
+def choose_second_opinion(task: dict, tier: int, risky: float | None, excluded_vendors: set[str], reasons: list[str]) -> dict | None:
     """Read-only second opinion due after the work is done, or None when off or not triggered."""
     so = AGENTS["second_opinion"]
     if not so or claude_only_kind(task):
@@ -1100,6 +1476,9 @@ def choose_second_opinion(task: dict, tier: int, risky: float | None) -> dict | 
         if model:
             out["model"] = latest_codex_model(model) if name == "codex" and not model.startswith("gpt-") else model
         out["effort"] = effort or out["effort"]
+    if is_excluded(name, out.get("model"), excluded_vendors):
+        reasons.append(f"second_opinion {name} skipped: excluded vendor")
+        return None
     return {**out, "read_only": True, "reason": ", ".join(triggers)}
 
 
@@ -1206,13 +1585,27 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
             reasons.append(f"user cap tier {max_tier}: {why}: not needed")
 
     row = TIERS[tier]
-    agent = choose_agent(task, tier, topic_scores)
+    reviews = task.get("reviews")
+    rules = AGENTS["exclude_vendors"]
+    resolved = None
+    if (rules or AGENTS["cross_vendor_review"]) and isinstance(reviews, str) and reviews.strip():
+        resolved = resolve_review_author(reviews.strip())
+    # Inheritance affects vendor restrictions only. Never invent Jev scores or raise the review tier.
+    matched_topics = set(resolved[1].get("topics", [])) if resolved else set()
+    matched_topics.update(name for name, value in (topic_scores or {}).items() if value >= POLICY["topic_threshold"])
+    excluded_vendors = set()
+    for topic, vendors in rules.items():
+        if topic in matched_topics:
+            excluded_vendors.update(vendors)
+        elif topic not in (topic_scores or {}):
+            reasons.append(f"warning: no Jev score for {topic}, skipping agents.exclude_vendors.{topic}")
+    agent = choose_agent(task, tier, topic_scores, resolved, matched_topics, excluded_vendors)
     reasons.extend(agent["notes"])
     if agent["why"]:
         reasons.append(f"agent {agent['agent']} ({agent['model']}): {agent['why']}")
     if agent["warning"]:
         reasons.append(agent["warning"])
-    second_opinion = choose_second_opinion(task, tier, risky)
+    second_opinion = choose_second_opinion(task, tier, risky, excluded_vendors, reasons)
     if second_opinion:
         reasons.append(f"second_opinion {second_opinion['agent']} ({second_opinion['model']}): {second_opinion['reason']}")
     return {
@@ -1234,6 +1627,8 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
         "reasons": reasons,
         "probabilities": None if answers is None else {k: round(v, 2) for k, v in probabilities.items()},
         "topics": topic_scores or None,
+        **({"matched_topics": sorted(matched_topics)} if matched_topics else {}),
+        **({"excluded_vendors": sorted(excluded_vendors)} if excluded_vendors else {}),
         "skill_hint": None if answers is None else skill_hint,
     }
 
@@ -1251,9 +1646,12 @@ def agents_summary() -> dict | None:
                         "browser": AGENTS["claude_only_browser"],
                         **({"min_tier": AGENTS["claude_only_min_tier"]} if AGENTS["claude_only_min_tier"] is not None else {}),
                         **({"agent": AGENTS["claude_only_agent"]} if AGENTS["claude_only_agent"] is not None else {})},
+        **({"topics": AGENTS["topics"]} if AGENTS["topics"] else {}),
+        **({"exclude_vendors": AGENTS["exclude_vendors"]} if AGENTS["exclude_vendors"] else {}),
         "fallback": AGENTS["fallback"],
         **({"quota_chain": AGENTS["quota_chain"]} if AGENTS["quota_chain"] else {}),
         **({"second_opinion": AGENTS["second_opinion"]} if AGENTS["second_opinion"] else {}),
+        **({"cross_vendor_review": AGENTS["cross_vendor_review"]} if AGENTS["cross_vendor_review"] else {}),
     }
 
 
@@ -1268,25 +1666,24 @@ def log_entry(entry: dict) -> None:
 
 def _route_tasks(tasks: list[dict]) -> tuple[dict, bool]:
     started = time.monotonic()
-    answers = error = model = None
+    answers = error = model = response = None
     notices: list[str] = []
-    # Skill hints run in parallel with the tier request. They are optional: errors become null, and they get
-    # only their own short deadline, so they can never change or noticeably delay the tier output.
+    # Skill hints run in parallel with the tier request unless bundled jointly with ask_jev. They are optional:
+    # errors become null, and they get only their own short deadline, so they never noticeably delay tier output.
     pool = ThreadPoolExecutor(max_workers=len(tasks) + 1)
     hint_futures: dict = {}
     skill_deadline = started
 
     def start_hints() -> None:
         nonlocal hint_futures, skill_deadline
-        skill_deadline = time.monotonic() + POLICY["skill_hint_timeout_seconds"]
         hint_futures = {}
+        if (PROVIDER or {}).get("joint_skill_hint") and not (PROVIDER or {}).get("one_question_per_request"):
+            return
+        skill_deadline = time.monotonic() + POLICY["skill_hint_timeout_seconds"]
         try:
             target = endpoint()
-            skills = installed_skills()
-            # Some providers cap the number of choices; the hint is optional, so it is skipped rather than cut down.
-            if skills and len(skills) < PROVIDER.get("max_choices", 255):
-                criteria = {name: short_description(text) or "(no description)" for name, text in sorted(skills.items())}
-                criteria[SKILL_NONE] = SKILL_NONE_DESC
+            criteria = skill_criteria_for_provider()
+            if criteria:
                 hint_futures = {task["id"]: pool.submit(ask_skill_hint, target, task["brief"], criteria, skill_deadline) for task in tasks}
         except Exception:
             hint_futures = {}
@@ -1297,37 +1694,41 @@ def _route_tasks(tasks: list[dict]) -> tuple[dict, bool]:
         use_provider(name)
         error = None
 
-    # A provider with a connect timeout (local, often behind a VPN) is probed first, so a dead link costs about a second.
-    fallback = fallback_name()
-    connect_timeout = (PROVIDER or {}).get("connect_timeout_seconds")
-    if connect_timeout:
-        try:
-            up, why = reachable(endpoint()[0], connect_timeout), f"no connection within {connect_timeout}s"
-        except Exception as exc:
-            up, why = False, str(exc)
-        if not up and fallback:
-            switch_to_fallback(fallback, why)
-            fallback = None
-        elif not up:
-            error = f"{PROVIDER_NAME} unreachable ({why})"
-    for _ in range(2):
-        if error:
-            break
+    # A provider with a connect timeout (local/clef, often behind a VPN) is probed first, so a dead link costs about a second.
+    tried_providers: set[str] = set()
+    for _ in range(max(1, len(CONFIG["providers"]))):
+        tried_providers.add(PROVIDER_NAME)
+        fallback = fallback_name(tried_providers)
+        connect_timeout = (PROVIDER or {}).get("connect_timeout_seconds")
+        if connect_timeout:
+            try:
+                up, why = reachable(endpoint()[0], connect_timeout), f"no connection within {connect_timeout}s"
+            except Exception as exc:
+                up, why = False, str(exc)
+            if not up and fallback:
+                switch_to_fallback(fallback, why)
+                continue
+            if not up:
+                error = f"{PROVIDER_NAME} unreachable ({why})"
+                break
         start_hints()
         try:
             response = pool.submit(ask_jev, tasks).result()
             answers, model = response["answers"], response.get("model")
             break
-        except Exception as exc:  # any failure falls back to the default tier, never blocks the orchestrator
+        except Exception as exc:  # any failure falls back to the next provider or default tier, never blocks the orchestrator
             error = str(exc)
             if not fallback:
                 break
             switch_to_fallback(fallback, error)
-            fallback = None
-    if answers is not None:  # after the tier answer, wait at most a short grace (and never past the hint deadline)
-        hint_wait_until = min(skill_deadline, time.monotonic() + SKILL_HINT_GRACE_SECONDS)
-        wait(list(hint_futures.values()), timeout=max(0.0, hint_wait_until - time.monotonic()))
-    skill_hints = {tid: future.result() if future.done() and not future.exception() else None for tid, future in hint_futures.items()}
+    if answers is not None and not hint_futures and (PROVIDER or {}).get("joint_skill_hint") and not (PROVIDER or {}).get("one_question_per_request"):
+        joint_criteria = (response or {}).get("skill_criteria") or skill_criteria_for_provider() or {}
+        skill_hints = {task["id"]: parse_skill_answer(answers.get(f"skill:{task['id']}"), joint_criteria) for task in tasks}
+    else:
+        if answers is not None:  # after the tier answer, wait at most a short grace (and never past the hint deadline)
+            hint_wait_until = min(skill_deadline, time.monotonic() + SKILL_HINT_GRACE_SECONDS)
+            wait(list(hint_futures.values()), timeout=max(0.0, hint_wait_until - time.monotonic()))
+        skill_hints = {tid: future.result() if future.done() and not future.exception() else None for tid, future in hint_futures.items()}
     pending_hints = any(not future.done() for future in hint_futures.values())
     pool.shutdown(wait=False)
     decisions = [decide(task, answers, error, skill_hints.get(task["id"]), notices) for task in tasks]

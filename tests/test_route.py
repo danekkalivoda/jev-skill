@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -526,6 +527,133 @@ class AgentChoice(unittest.TestCase):
                 self.assertEqual((d["agent"], d["model"], d["alternate"]),
                                  ("antigravity", "gemini-4-neon-high", None))
 
+    def test_agents_topics_routes_matched_topic_and_pins(self):
+        visual_spec = {"agent": "codex", "model": "astra", "effort": "high"}
+        settings = {
+            "topics": {
+                "security": 2,
+                "visual": {"weight": 2, "description": "visual design"},
+                "db": {"weight": 1, "description": "database migrations"},
+            },
+            "agents": {
+                "default": "claude",
+                "tiers": {"0": "claude", "1": "claude", "2": "claude", "3": "claude"},
+                "topics": {"visual": visual_spec, "db": "antigravity"},
+                "fallback": True,
+            },
+        }
+        _, _, agents, warnings = load_settings(settings)
+        self.assertEqual(warnings, [])
+        self.assertEqual(agents["topics"], {
+            "visual": visual_spec,
+            "db": {"agent": "antigravity", "model": None, "effort": None},
+        })
+        with with_agents(settings):
+            self.assertEqual(route.agents_summary()["topics"], agents["topics"])
+            matched = route.decide(
+                {"id": "t"},
+                {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.85}, "topic:db:t": {"noul": 0.1}},
+                None,
+            )
+            shorthand = route.decide(
+                {"id": "t"},
+                {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.1}, "topic:db:t": {"noul": 0.7}},
+                None,
+            )
+            unmatched = route.decide(
+                {"id": "t"},
+                {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.2}, "topic:db:t": {"noul": 0.1}},
+                None,
+            )
+            jev_down = route.decide({"id": "t"}, None, "down")
+            forced = route.decide(
+                {"id": "t", "agent": "claude", "agent_reason": "user asked"},
+                {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.85}, "topic:db:t": {"noul": 0.1}},
+                None,
+            )
+            forced_same = route.decide(
+                {"id": "t", "agent": "codex"},
+                {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.85}, "topic:db:t": {"noul": 0.1}},
+                None,
+            )
+        self.assertEqual((matched["agent"], matched["model"], matched["effort"], matched["alternate"]),
+                         ("codex", "gpt-6-astra", "high", None))
+        self.assertTrue(any("topic visual 0.85 routed to codex" in line for line in matched["reasons"]))
+        self.assertEqual((shorthand["agent"], shorthand["model"], shorthand["alternate"]),
+                         ("antigravity", "gemini-4-neon-medium", None))
+        self.assertEqual(unmatched["agent"], "claude")
+        self.assertIsNotNone(unmatched["alternate"])
+        self.assertEqual(jev_down["agent"], "claude")
+        self.assertEqual((forced["agent"], forced["alternate"]), ("claude", None))
+        self.assertTrue(any("overriding agents.topics" in line for line in forced["reasons"]))
+        self.assertFalse(any(line.startswith("warning:") for line in forced_same["reasons"]))
+
+    def test_agents_topics_precedence_below_claude_only(self):
+        settings = {
+            "topics": {"security": 2, "visual": {"weight": 2, "description": "visual design"}},
+            "agents": {
+                "default": "claude",
+                "claude_only": {
+                    "topics": ["security"],
+                    "kinds": ["review"],
+                    "browser": True,
+                    "agent": {"agent": "codex", "model": "astra", "effort": "xhigh"},
+                },
+                "topics": {"visual": {"agent": "codex", "model": "astra", "effort": "high"}},
+            },
+        }
+        self.assertEqual(load_settings(settings)[3], [])
+        both_topics = {**answers(STANDARD), "topic:security:t": {"noul": 0.9}, "topic:visual:t": {"noul": 0.9}}
+        visual_only = {**answers(STANDARD), "topic:security:t": {"noul": 0.1}, "topic:visual:t": {"noul": 0.9}}
+        with with_agents(settings):
+            by_review = route.decide({"id": "t", "kind": "review"}, visual_only, None)
+            by_security = route.decide({"id": "t"}, both_topics, None)
+            by_browser = route.decide({"id": "t", "browser": True}, visual_only, None)
+            by_visual = route.decide({"id": "t"}, visual_only, None)
+        for d in (by_review, by_security, by_browser):
+            self.assertEqual((d["agent"], d["model"], d["effort"], d["alternate"]),
+                             ("codex", "gpt-6-astra", "xhigh", None))
+        self.assertEqual((by_visual["agent"], by_visual["model"], by_visual["effort"], by_visual["alternate"]),
+                         ("codex", "gpt-6-astra", "high", None))
+
+    def test_agents_topics_merge_validation_and_omitted_default(self):
+        user = {
+            "topics": {"security": 2, "visual": {"weight": 2, "description": "ui"}, "db": {"weight": 1, "description": "sql"}},
+            "agents": {"topics": {"visual": "codex", "db": "antigravity"}},
+        }
+        project = {"agents": {"topics": {"visual": {"agent": "codex", "model": "astra", "effort": "high"}, "db": None}}}
+        _, _, merged, warnings = load_settings(user, project)
+        self.assertEqual(warnings, [])
+        self.assertEqual(merged["topics"], {"visual": {"agent": "codex", "model": "astra", "effort": "high"}})
+
+        # Project can clear agents.topics completely with null.
+        _, _, cleared, warnings = load_settings(user, {"agents": {"topics": None}})
+        self.assertEqual((cleared["topics"], warnings), ({}, []))
+
+        # Omitted agents.topics keeps empty dict and omits key from agents_summary.
+        _, _, omitted, warnings = load_settings(DAN)
+        self.assertEqual((omitted["topics"], warnings), ({}, []))
+        with with_agents(DAN):
+            self.assertNotIn("topics", route.agents_summary())
+
+        # Validation warnings: not an object, inactive topic, invalid spec.
+        _, _, not_obj, w_obj = load_settings({"agents": {"topics": ["visual"]}})
+        self.assertEqual(not_obj["topics"], {})
+        self.assertTrue(any("agents.topics must be an object" in w for w in w_obj))
+
+        bad = {
+            "topics": {"visual": {"weight": 2, "description": "ui"}},
+            "agents": {"topics": {
+                "inactive": "codex",
+                "visual": {"agent": "codex", "effort": "turbo"},
+            }},
+        }
+        _, _, parsed, w_bad = load_settings(bad)
+        text = "\n".join(w_bad)
+        self.assertIn("inactive is not active", text)
+        self.assertIn("agents.topics.visual", text)
+        self.assertNotIn("visual", parsed["topics"])
+
 
 class BackendRouting(unittest.TestCase):
     local_url = "https://worker.example.test/v1/models?check=1"
@@ -573,6 +701,7 @@ class BackendRouting(unittest.TestCase):
                     mock.patch.object(route.http.client, "HTTPSConnection") as https, \
                     mock.patch.object(route.http.client, "HTTPConnection") as http:
                 https.return_value.request.side_effect = ConnectionRefusedError()
+                http.return_value.getresponse.return_value.status = 200
                 http.return_value.getresponse.side_effect = proxy_error
                 for _ in range(2):
                     decision = route.decide({"id": "t"}, answers(STANDARD), None)
@@ -589,11 +718,21 @@ class BackendRouting(unittest.TestCase):
                 mock.patch.object(route.http.client, "HTTPSConnection") as https, \
                 mock.patch.object(route.http.client, "HTTPConnection") as http:
             https.return_value.getresponse.return_value.status = 401
+            http.return_value.getresponse.return_value.status = 401
             for probabilities in (MECHANICAL, STANDARD):
                 self.assertEqual(route.decide({"id": "t"}, answers(probabilities), None)["agent"], "local")
             https.assert_called_once()
             https.return_value.request.assert_called_once_with("GET", "/v1/models?check=1")
             http.assert_called_once_with("127.0.0.1", 9001, timeout=1.5)  # the overflow agent, cached after the first decision
+
+    def test_health_treats_5xx_as_down_and_4xx_as_up(self):
+        self.addCleanup(route.backend_is_up.cache_clear)
+        for status, expected in ((200, True), (401, True), (404, True),
+                                 (500, False), (502, False), (503, False), (504, False)):
+            route.backend_is_up.cache_clear()
+            with self.subTest(status=status), mock.patch.object(route.http.client, "HTTPConnection") as http:
+                http.return_value.getresponse.return_value.status = status
+                self.assertIs(route.backend_is_up(self.proxy_url), expected)
 
     def test_claude_only_rules_and_explicit_requests(self):
         settings = {"topics": {"security": 1}, "agents": {
@@ -722,6 +861,43 @@ class BackendRouting(unittest.TestCase):
         self.assertEqual(agents["tiers"][1]["agent"], "proxy")
         self.assertEqual(agents["custom"]["proxy"]["launch"], "proxy-worker")
         self.assertIn("agents.custom must be defined in user settings", warnings[0])
+
+    def test_custom_agent_browser_false_uses_when_down(self):
+        custom = {
+            "studio": {"launch": "studio-worker", "health_url": self.local_url, "when_down": "antigravity", "browser": False},
+            "ollama": {"launch": "ollama-worker", "health_url": self.proxy_url, "when_down": "antigravity"},
+            "chain": {"launch": "chain-worker", "when_down": "studio", "browser": False},
+            "bare": {"launch": "bare-worker", "browser": False},
+        }
+        settings = {"agents": {
+            "custom": custom,
+            "claude_only": {"browser": False},
+            "tiers": {"0": "studio", "1": "ollama"},
+            "read_only": {"tiers": {"0": "studio"}},
+        }}
+        _, _, _, warnings = load_settings(settings)
+        self.assertEqual(warnings, [])
+        with with_agents(settings), mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "1"}):
+            browser_task = route.decide({"id": "t", "browser": True, "read_only": True}, answers(MECHANICAL), None)
+            plain_task = route.decide({"id": "t", "read_only": True}, answers(MECHANICAL), None)
+            default_custom = route.decide({"id": "t", "browser": True}, answers(STANDARD), None)
+            chained = route.decide({"id": "t", "browser": True, "agent": "chain"}, answers(MECHANICAL), None)
+            bare = route.decide({"id": "t", "browser": True, "agent": "bare"}, answers(MECHANICAL), None)
+            review = route.decide({"id": "t", "browser": True, "kind": "review"}, answers(MECHANICAL), None)
+        self.assertEqual((browser_task["agent"], browser_task["model"]), ("antigravity", "gemini-4-neon-low"))
+        self.assertIn("studio: no browser, using antigravity", browser_task["reasons"])
+        self.assertEqual(plain_task["agent"], "studio")
+        self.assertEqual(default_custom["agent"], "ollama")
+        self.assertEqual(chained["agent"], "antigravity")
+        self.assertIn("chain: no browser, using studio", chained["reasons"])
+        self.assertIn("studio: no browser, using antigravity", chained["reasons"])
+        self.assertEqual((bare["agent"], bare["model"]), ("claude", "haiku"))
+        self.assertIn("bare: no browser, using claude", bare["reasons"])
+        self.assertEqual(review["agent"], "claude")
+        bad = {"agents": {"custom": {"studio": {"launch": "studio-worker", "browser": "no"}}}}
+        _, _, agents, bad_warnings = load_settings(bad)
+        self.assertEqual(agents["custom"]["studio"], {"launch": "studio-worker"})
+        self.assertTrue(any("agents.custom.studio: browser must be true or false" in line for line in bad_warnings))
 
 
 class SecondOpinion(unittest.TestCase):
@@ -1098,6 +1274,480 @@ class QuotaChain(unittest.TestCase):
             self.assertEqual(route.main(["--clear-exhausted", "claude", "fable"]), 0)
         cleared = json.loads(out.getvalue())
         self.assertEqual((cleared["removed"], cleared["remaining"]), (["claude:fable"], []))
+
+
+class VendorExclusions(unittest.TestCase):
+    opus = {"agent": "claude", "model": "opus"}
+    neon = {"agent": "antigravity", "model": "gemini-4-neon-xhigh"}
+
+    def settings(self, **agents):
+        return {"topics": {"security": 1, "visual": {"weight": 1, "description": "visual design"}},
+                "agents": {"exclude_vendors": {"security": ["openai"]}, **agents}}
+
+    def decide(self, task=None, security=0.6, visual=0.1, **agents):
+        data = answers(STANDARD)
+        data["topic:security:t"] = {"noul": security}
+        data["topic:visual:t"] = {"noul": visual}
+        with with_agents(self.settings(**agents)):
+            return route.decide({"id": "t", **(task or {})}, data, None)
+
+    def test_merge_clear_and_summary(self):
+        settings = self.settings(exclude_vendors={"security": [" OpenAI ", "openai"], "visual": ["google"]})
+        _, _, agents, warnings = load_settings(settings, {"agents": {"exclude_vendors": {"visual": []}}})
+        self.assertEqual(warnings, [])
+        with mock.patch.object(route, "AGENTS", agents):
+            self.assertEqual(route.agents_summary()["exclude_vendors"], {"security": ["openai"]})
+        with with_agents(self.settings(exclude_vendors={"security": []})):
+            self.assertNotIn("exclude_vendors", route.agents_summary())
+
+    def test_validation_and_custom_vendor_conflict(self):
+        settings = self.settings(custom={"mine": {"vendor": "Acme", "launch": "run"}},
+                                 topics={"security": "mine"},
+                                 exclude_vendors={"security": ["ACME", "bad", {}], "visual": "google", "off": ["local"]})
+        _, _, agents, warnings = load_settings(settings)
+        self.assertEqual(agents["exclude_vendors"], {"security": ["acme"]})
+        for expected in ("unknown vendor", "not active", "must be a list", "agents.topics.security"):
+            self.assertIn(expected, " ".join(warnings))
+        self.assertIn("must be an object", " ".join(load_settings(self.settings(exclude_vendors=[]))[3]))
+
+    def test_overlapping_topics_skip_excluded_route_in_either_order(self):
+        for topics in ({"visual": "codex", "security": self.opus}, {"security": self.opus, "visual": "codex"}):
+            decision = self.decide(visual=0.9, topics=topics)
+            self.assertEqual(decision["model"], "opus")
+            self.assertEqual(decision["matched_topics"], ["security", "visual"])
+            self.assertEqual(decision["excluded_vendors"], ["openai"])
+            self.assertIn("topic security", " ".join(decision["reasons"]))
+
+    def test_redirect_before_quota_chain_and_pin(self):
+        config = {"claude_only": {"agent": "codex"}, "topics": {"security": self.opus}}
+        task = {"kind": "review"}
+        self.assertIsNone(self.decide(task, fallback="antigravity", **config)["alternate"])
+        chain = {"claude:opus": ["codex", self.neon]}
+        decision = self.decide(task, quota_chain=chain, **config)
+        self.assertEqual(decision["model"], "opus")
+        self.assertEqual(decision["alternate"]["model"], self.neon["model"])
+        with mock.patch.object(route, "load_quota_state", return_value={"claude:opus": {"until": "later"}}):
+            switched = self.decide(task, quota_chain=chain, **config)
+        self.assertEqual(switched["model"], self.neon["model"])
+        self.assertIsNone(switched["alternate"])
+
+    def test_fallback_and_builtin_redirect(self):
+        self.assertIsNone(self.decide(fallback=True)["alternate"])
+        self.assertEqual(self.decide(fallback="antigravity")["alternate"]["agent"], "antigravity")
+        self.assertEqual(self.decide(default="codex")["agent"], "claude")
+        self.assertEqual(self.decide(default="codex", security=0.59)["agent"], "codex")
+
+    def test_no_allowed_vendor_keeps_pick_with_warning(self):
+        decision = self.decide(default="codex", exclude_vendors={"security": ["google", "anthropic", "openai"]})
+        self.assertEqual(decision["agent"], "codex")
+        self.assertIsNone(decision["alternate"])
+        self.assertTrue(any(line.startswith("warning:") for line in decision["reasons"]))
+
+    def test_no_score_fails_open_with_warning(self):
+        with with_agents(self.settings(default="codex")):
+            for data in (None, answers(STANDARD)):
+                decision = route.decide({"id": "t"}, data, "timeout")
+                self.assertEqual(decision["agent"], "codex")
+                self.assertNotIn("excluded_vendors", decision)
+                self.assertTrue(any(line.startswith("warning:") and "security" in line for line in decision["reasons"]))
+
+    def test_partial_score_warns_in_settings_and_applies_other_rule(self):
+        data = {**answers(STANDARD), "topic:visual:t": {"noul": 0.8}}
+        settings = self.settings(default="codex", exclude_vendors={"security": ["openai"], "visual": ["google"]})
+        with with_agents(settings), mock.patch.object(route, "ask_jev", return_value={"answers": data}), \
+                mock.patch.object(route, "installed_skills", return_value={}):
+            output = route.route_tasks([{"id": "t", "brief": "Update layout"}])
+        self.assertIn("agents.exclude_vendors.security", " ".join(output["settings"]["warnings"]))
+        self.assertEqual(output["decisions"][0]["excluded_vendors"], ["google"])
+        self.assertEqual(output["decisions"][0]["agent"], "codex")
+
+    def test_review_inherits_without_scoring_or_cross_vendor_and_even_when_forced(self):
+        author = ("ctx_a", {"agent": "claude", "model": "opus", "topics": ["security"]})
+        with with_agents(self.settings(default="codex", topics={"security": self.neon})), \
+                mock.patch.object(route, "resolve_review_author", return_value=author):
+            task = {"id": "t", "reviews": "ctx_a"}
+            decision = route.decide(task, None, "timeout")
+            self.assertIsNone(decision["topics"])
+            self.assertEqual(decision["tier"], 1)
+            self.assertEqual(decision["model"], self.neon["model"])
+            self.assertEqual(decision["matched_topics"], ["security"])
+            self.assertFalse(any(line.startswith("warning:") for line in decision["reasons"]))
+            forced = route.decide({**task, "agent": "codex"}, None, "timeout")
+            self.assertEqual(forced["agent"], "codex")
+            self.assertEqual(forced["excluded_vendors"], ["openai"])
+            self.assertTrue(any(line.startswith("warning:") for line in forced["reasons"]))
+
+    def test_inheritance_does_not_activate_claude_only_or_topic_floor(self):
+        settings = self.settings(default="antigravity", claude_only={"topics": ["security"]})
+        settings["topics"]["security"] = 4
+        data = {**answers(STANDARD), "topic:security:t": {"noul": 0.1}}
+        with with_agents(settings), mock.patch.object(route, "find_author", return_value={"topics": ["security"]}):
+            decision = route.decide({"id": "t", "reviews": "ctx_a"}, data, None)
+        self.assertEqual((decision["agent"], decision["tier"]), ("antigravity", 1))
+        self.assertEqual(decision["topics"], {"security": 0.1})
+        self.assertEqual(decision["excluded_vendors"], ["openai"])
+
+    def test_second_opinion_suppressed_only_for_excluded_vendor(self):
+        opinion = {"agent": "codex", "when": {"min_tier": 1}}
+        decision = self.decide(second_opinion=opinion)
+        self.assertNotIn("second_opinion", decision)
+        self.assertIn("second_opinion codex skipped", " ".join(decision["reasons"]))
+        self.assertIn("second_opinion", self.decide(second_opinion={**opinion, "agent": "antigravity"}))
+
+    def test_custom_mixed_fallback_chain_and_model_prefix(self):
+        custom = {"a": {"launch": "a", "when_down": "b"},
+                  "b": {"launch": "b", "max_concurrent": 1, "overflow": "c"},
+                  "c": {"launch": "c", "model": "gpt-6-sol", "when_down": "a"}}
+        self.assertEqual(self.decide(custom=custom, default="a")["agent"], "claude")
+        self.assertIsNone(self.decide(custom=custom, fallback="a")["alternate"])
+        self.assertEqual(self.decide(custom=custom, default="a", exclude_vendors={"security": ["google"]})["agent"], "a")
+
+
+class CrossVendorReview(unittest.TestCase):
+    NEON, SOL, OPUS = ({"agent": "antigravity", "model": "gemini-4-neon-high"}, {"agent": "codex", "model": "sol", "effort": "high"},
+                       {"agent": "claude", "model": "opus"})
+    AUTHORS = {"ctx_gemini": ("antigravity", "gemini-4-neon-medium"), "ctx_codex": ("codex", "gpt-6-sol"),
+               "ctx_claude": ("claude", "sonnet"), "ctx_local": ("small", "some-model")}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "decisions.jsonl"
+        self.db = Path(tmp.name) / "orchestration.db"
+        self.write_log(*(self.spawned(id, *who) for id, who in self.AUTHORS.items()))
+        for patcher in (mock.patch.object(route, "LOG", self.log),
+                        mock.patch.dict(os.environ, {"JEV_QUOTA_STATE": str(Path(tmp.name) / "quota.json"),
+                                                     "JEV_ORCA_DB": str(self.db)})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def spawned(self, dispatch_id, agent, model, **extra):
+        return json.dumps({"source": "spawn", "dispatchId": dispatch_id, "requested": {"agent": "claude", "model": "haiku"},
+                           "actual": {"agent": agent, "model": model, "effort": None}, **extra})
+
+    def write_log(self, *lines):
+        self.log.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+
+    def settings(self, review, **agents):
+        return {"agents": {"default": "claude", "fallback": False, "cross_vendor_review": review, **agents}}
+
+    def review(self, reviews, review=None, task=None, **agents):
+        settings = self.settings(review or {"order": [self.NEON, self.SOL, self.OPUS]}, **agents)
+        with with_agents(settings):
+            return route.decide({"id": "t", "kind": "review", "reviews": reviews, **(task or {})}, answers(STANDARD), None)
+
+    def picked(self, decision):
+        return decision["agent"], decision["model"]
+
+    def write_dispatches(self, *rows):
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, follow_up_of_dispatch_id TEXT, retry_of_dispatch_id TEXT)")
+            db.executemany("INSERT INTO dispatch_contexts VALUES (?, ?, ?)", rows)
+
+    def test_direct_author_does_not_open_orca_db(self):
+        with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("direct hits must skip SQLite")):
+            decision = self.review("ctx_gemini")
+        self.assertEqual(self.picked(decision), ("codex", "gpt-6-sol"))
+        self.assertTrue(any("ctx_gemini was written by antigravity (gemini-4-neon-medium, google)" in r
+                            for r in decision["reasons"]))
+
+    def test_exclusions_inherit_from_spawn_and_filter_reviewers_with_one_lookup(self):
+        self.write_log(self.spawned("ctx_work", "claude", "opus", topics=["security"]),
+                       self.spawned("ctx_work", "codex", "gpt-6-sol", source="other"))
+        settings = self.settings({"order": [self.SOL, self.OPUS, self.NEON]}, exclude_vendors={"security": ["openai"]})
+        settings["topics"] = {"security": 1}
+        with with_agents(settings), mock.patch.object(route, "find_author", wraps=route.find_author) as lookup:
+            decision = route.decide({"id": "t", "reviews": "ctx_work"}, None, "timeout")
+        lookup.assert_called_once_with("ctx_work")
+        self.assertEqual(decision["agent"], "antigravity")
+        self.assertIsNone(decision["alternate"])
+        self.assertEqual(decision["matched_topics"], ["security"])
+
+    def test_follow_up_resolves_author(self):
+        self.write_dispatches(("ctx_child", "ctx_gemini", None))
+        decision = self.review("ctx_child")
+        self.assertEqual(self.picked(decision), ("codex", "gpt-6-sol"))
+        self.assertTrue(any("ctx_child (via ctx_gemini) was written by antigravity (gemini-4-neon-medium, google)" in r
+                            for r in decision["reasons"]))
+
+    def test_follow_up_and_retry_chain_resolves_author(self):
+        self.write_dispatches(("ctx_child", "ctx_retry", None), ("ctx_retry", None, "ctx_codex"))
+        decision = self.review("ctx_child", {"order": [self.SOL, self.NEON]})
+        self.assertEqual(self.picked(decision), ("antigravity", "gemini-4-neon-high"))
+        self.assertTrue(any("ctx_child (via ctx_codex) was written by codex (gpt-6-sol, openai)" in r
+                            for r in decision["reasons"]))
+
+    def test_dispatch_cycle_stops_before_revisiting_a_parent(self):
+        self.write_dispatches(("ctx_child", "ctx_retry", None), ("ctx_retry", None, "ctx_child"))
+        with mock.patch.object(route, "find_author", wraps=route.find_author) as lookup:
+            decision = self.review("ctx_child")
+        self.assertEqual(lookup.call_args_list, [mock.call("ctx_child"), mock.call("ctx_retry")])
+        self.assertTrue(any("author of ctx_child not found" in r for r in decision["reasons"]))
+
+    def test_missing_orca_db_falls_back_without_creating_it(self):
+        decision = self.review("ctx_child")
+        self.assertEqual(self.picked(decision), self.picked(self.review(None)))
+        self.assertTrue(any("author of ctx_child not found" in r for r in decision["reasons"]))
+        self.assertFalse(self.db.exists())
+
+    def test_old_orca_schema_falls_back(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, retry_of_dispatch_id TEXT)")
+        decision = self.review("ctx_child")
+        self.assertEqual(self.picked(decision), self.picked(self.review(None)))
+        self.assertTrue(any("author of ctx_child not found" in r for r in decision["reasons"]))
+
+    def test_off_by_default_and_when_disabled(self):
+        for agents in ({"default": "codex"}, {"default": "codex", "cross_vendor_review": False}):
+            with self.subTest(agents=agents), with_agents({"agents": agents}), \
+                    mock.patch.object(route, "find_author", side_effect=AssertionError("log must not be read")):
+                task = {"id": "t", "kind": "review"}
+                plain = route.decide(task, answers(STANDARD), None)
+                self.assertEqual(route.decide({**task, "reviews": "ctx_claude"}, answers(STANDARD), None), plain)
+                self.assertNotIn("cross_vendor_review", route.agents_summary())
+        self.assertEqual(route.decide({"id": "t", "reviews": "ctx_claude"}, answers(STANDARD), None),
+                         route.decide({"id": "t"}, answers(STANDARD), None))
+
+    def test_enabled_setting_leaves_other_tasks_alone(self):
+        for task in ({"id": "t"}, {"id": "t", "kind": "review"}):
+            with with_agents(self.settings(False)):
+                plain = route.decide(task, answers(STANDARD), None)
+            with with_agents(self.settings({"order": [self.SOL]})):
+                self.assertEqual(route.decide(task, answers(STANDARD), None), plain)
+
+    def test_every_author_vendor_gets_another_vendor(self):
+        neon, sol, opus = ("antigravity", "gemini-4-neon-high"), ("codex", "gpt-6-sol"), ("claude", "opus")
+        cases = [
+            ("ctx_gemini", [self.NEON, self.SOL, self.OPUS], sol, opus),
+            ("ctx_gemini", [self.NEON, self.OPUS, self.SOL], opus, sol),
+            ("ctx_codex", [self.SOL, self.NEON, self.OPUS], neon, opus),
+            ("ctx_codex", [self.SOL, self.OPUS, self.NEON], opus, neon),
+            ("ctx_claude", [self.OPUS, self.NEON, self.SOL], neon, sol),
+            ("ctx_claude", [self.OPUS, self.SOL, self.NEON], sol, neon),
+        ]
+        for author, order, first, second in cases:
+            with self.subTest(author=author, first=first):
+                decision = self.review(author, {"order": order})
+                self.assertEqual(self.picked(decision), first)
+                self.assertEqual((decision["alternate"]["agent"], decision["alternate"]["model"]), second)
+                reason = next(r for r in decision["reasons"] if "cross-vendor review" in r)
+                self.assertIn(author, reason)
+                self.assertIn(self.AUTHORS[author][1], reason)
+        self.assertEqual(self.review("ctx_gemini")["effort"], "high")
+
+    def test_by_author_replaces_the_order(self):
+        review = {"order": [self.SOL, self.OPUS], "by_author": {"google": [self.OPUS], "local": []}}
+        self.assertEqual(self.picked(self.review("ctx_gemini", review)), ("claude", "opus"))
+        self.assertEqual(self.picked(self.review("ctx_claude", review)), ("codex", "gpt-6-sol"))
+        local = self.review("ctx_local", review)
+        self.assertEqual(self.picked(local), ("claude", "sonnet"))
+        self.assertTrue(any("no reviewers set for local" in r for r in local["reasons"]))
+
+    def test_unknown_author_uses_normal_routing(self):
+        normal = self.review(None)
+        logs = {
+            "unknown id": lambda: None,
+            "empty": lambda: self.write_log(),
+            "no agent": lambda: self.write_log('{"dispatchId": "ctx_x", "actual": null}', '{"dispatchId": "ctx_x", "actual": {"agent": 3}}'),
+            "missing": self.log.unlink,
+        }
+        for name, prepare in logs.items():
+            with self.subTest(name):
+                prepare()
+                decision = self.review("ctx_x")
+                self.assertTrue(any("author of ctx_x not found" in r for r in decision["reasons"]))
+                without_note = [r for r in decision["reasons"] if "ctx_x" not in r]
+                self.assertEqual({**decision, "reasons": without_note}, normal)
+        for bad in (7, "", "  ", ["ctx_gemini"]):
+            self.assertEqual(self.review(bad), normal)
+
+    def test_damaged_lines_are_skipped_and_the_last_start_wins(self):
+        self.write_log(self.spawned("ctx_x", "claude", "opus"), '{"dispatchId": "ctx_x", "actual": {"agent"', '["ctx_x"]', '"ctx_x"', "",
+                       self.spawned("ctx_review", "claude", "opus", reviews="ctx_x"),
+                       self.spawned("ctx_x", "antigravity", "gemini-4-neon-low"))
+        with self.log.open("ab") as log:
+            log.write(b'\xff\xfe ctx_x\n{"dispatchId": "ctx_x", "actual": {"agent": "codex", "mo')  # another process is still writing
+        self.assertEqual(route.find_author("ctx_x"), {"agent": "antigravity", "model": "gemini-4-neon-low"})
+        self.assertEqual(self.picked(self.review("ctx_x")), ("codex", "gpt-6-sol"))
+
+    def test_explicit_agent_and_browser_rule_win(self):
+        asked = self.review("ctx_gemini", task={"agent": "antigravity", "agent_reason": "user said so"})
+        self.assertEqual(asked["agent"], "antigravity")
+        self.assertFalse(any("cross-vendor" in r for r in asked["reasons"]))
+        browser = self.review("ctx_claude", task={"browser": True})
+        self.assertEqual(browser["agent"], "claude")
+        self.assertTrue(any("cross-vendor review skipped: browser" in r for r in browser["reasons"]))
+        self.assertEqual(self.review("ctx_claude", task={"browser": True}, claude_only={"browser": False})["agent"], "antigravity")
+
+    def test_topic_rule_does_not_bring_the_author_vendor_back(self):
+        with with_agents(self.settings({"order": [self.SOL]}, claude_only={"topics": ["security"]}), {"security": (1, "security work")}):
+            decision = route.decide({"id": "t", "reviews": "ctx_claude"}, {**answers(STANDARD), "topic:security:t": {"noul": 0.9}}, None)
+        self.assertEqual(decision["agent"], "codex")
+
+    def test_quota_skips_to_the_next_vendor_never_to_the_author(self):
+        chain = {"codex:sol": [self.NEON, {"agent": "codex", "model": "luna"}]}
+        route.mark_exhausted("codex", "gpt-6-sol", until="5h")
+        decision = self.review("ctx_gemini", quota_chain=chain)
+        self.assertEqual(self.picked(decision), ("claude", "opus"))
+        self.assertTrue(any("codex (gpt-6-sol) skipped, quota exhausted" in r for r in decision["reasons"]))
+        # Only when the whole list is used up does the quota_chain of a listed reviewer help, still without the author's vendor.
+        route.mark_exhausted("claude", until="5h")
+        decision = self.review("ctx_gemini", quota_chain=chain)
+        self.assertEqual((self.picked(decision), decision["alternate"]), (("codex", "gpt-6-luna"), None))
+        route.mark_exhausted("codex", until="5h")
+        decision = self.review("ctx_gemini", quota_chain=chain)
+        self.assertEqual(self.picked(decision), ("claude", "sonnet"))
+        self.assertTrue(any(r.startswith("warning: cross-vendor review") for r in decision["reasons"]))
+
+    def test_custom_agents_availability_and_vendor(self):
+        custom = {"small": {"launch": "small"}, "proxy": {"launch": "proxy", "vendor": "Anthropic", "health_url": "http://proxy.example.test"},
+                  "nobrowser": {"launch": "nb", "browser": False}}
+        order = {"order": ["proxy", "nobrowser", self.SOL], "by_author": {"anthropic": ["proxy", self.SOL]}}
+        settings = {"custom": custom, "claude_only": {"browser": False}}
+        with mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), mock.patch.object(route, "backend_is_up", return_value=False):
+            decision = self.review("ctx_gemini", order, {"browser": True}, **settings)
+        self.assertEqual(self.picked(decision), ("codex", "gpt-6-sol"))
+        self.assertTrue(any("proxy (None) skipped, down" in r for r in decision["reasons"]))
+        self.assertTrue(any("nobrowser (None) skipped, no browser" in r for r in decision["reasons"]))
+        with mock.patch.object(route, "backend_is_up", return_value=True):
+            self.assertEqual(self.review("ctx_claude", order, **settings)["agent"], "codex")  # proxy serves the author's vendor
+            self.assertEqual(self.review("ctx_local", order, **settings)["agent"], "proxy")
+
+    def test_bad_settings_warn_and_are_skipped(self):
+        for review, needle, usable in (
+            ("codex", "must be an object or false", False),
+            ({}, "at least one reviewer", False),
+            ({"order": "codex"}, "must be a list", False),
+            ({"order": ["nope"]}, "unknown agent", False),
+            ({"order": ["codex"], "by_author": []}, "by_author must be an object", True),
+            ({"order": ["codex"], "by_author": {"gemini": ["codex"]}}, "unknown vendor", True),
+            ({"order": ["codex"], "x": 1}, "unknown key x", True),
+        ):
+            with self.subTest(review=review):
+                _, _, agents, warnings = load_settings(self.settings(review))
+                self.assertIn(needle, "\n".join(warnings))
+                self.assertEqual(agents["cross_vendor_review"] is not None, usable)
+        # A list with only bad entries is a mistake, so that author still gets the general order.
+        _, _, agents, _ = load_settings(self.settings({"order": ["codex"], "by_author": {"google": ["nope"]}}))
+        self.assertEqual(agents["cross_vendor_review"]["by_author"], {})
+        # A project can turn it off.
+        _, _, agents, warnings = load_settings(self.settings({"order": ["codex"]}), {"agents": {"cross_vendor_review": False}})
+        self.assertEqual((agents["cross_vendor_review"], warnings), (None, []))
+
+
+class ClefProviderTests(unittest.TestCase):
+    """Optional `clef` provider: joint skill_hint in 1 request, frontier_coverage 0.25, and clef -> local -> typesafe fallback."""
+
+    def setUp(self):
+        self.addCleanup(route.use_provider, route.PROVIDER_NAME)
+        route.use_provider("clef")
+
+    def test_clef_joint_skill_hint_and_frontier_coverage(self):
+        seen_questions = []
+        settings = {"JEV_CLEF_URL": "https://studio.ts.net:8447/v1/systemone"}
+
+        def fake_post(target, questions):
+            seen_questions.append(dict(questions))
+            # P(tier<=2)=0.30 (>=0.25 -> drops to tier 2 on clef) vs P(tier<=2)=0.15 (<0.25 -> stays tier 3)
+            ans = {
+                "tier:a": {"score": 2.6, "confidence": 0.9, "probabilities": {"0": 0.0, "1": 0.05, "2": 0.25, "3": 0.70}},
+                "risky:a": {"noul": 0.1},
+                "unclear:a": {"noul": 0.05},
+                "topic:security:a": {"noul": 0.05},
+                "skill:a": {"choice": "tdd", "confidence": 0.85},
+                "tier:b": {"score": 2.8, "confidence": 0.9, "probabilities": {"0": 0.0, "1": 0.05, "2": 0.10, "3": 0.85}},
+                "risky:b": {"noul": 0.1},
+                "unclear:b": {"noul": 0.05},
+                "topic:security:b": {"noul": 0.05},
+                "skill:b": {"choice": "none", "confidence": 0.92},
+            }
+            return {"answers": ans, "model": "clef-2"}
+
+        out = io.StringIO()
+        stdin = io.StringIO(json.dumps({"tasks": [{"id": "a", "brief": "write unit test"}, {"id": "b", "brief": "design architecture"}]}))
+        with mock.patch.object(route, "load_setting", side_effect=settings.get), \
+                mock.patch.object(route, "reachable", return_value=True), \
+                mock.patch.object(route, "installed_skills", return_value={"debugging": "find bug", "tdd": "test first"}), \
+                mock.patch.object(route, "ask_skill_hint", side_effect=AssertionError("must not spawn ask_skill_hint threads")), \
+                mock.patch.object(route, "post_questions", side_effect=fake_post), \
+                mock.patch("sys.stdin", stdin), contextlib.redirect_stdout(out):
+            self.assertEqual(route.main(), 0)
+
+        self.assertEqual(len(seen_questions), 1)
+        self.assertIn("skill:a", seen_questions[0])
+        self.assertIn("skill:b", seen_questions[0])
+        output = json.loads(out.getvalue())
+        self.assertEqual(output["provider"], "clef")
+        by_id = {d["id"]: d for d in output["decisions"]}
+        self.assertEqual(by_id["a"]["tier"], 2)
+        self.assertEqual(by_id["a"]["skill_hint"], {"name": "tdd", "confidence": 0.85})
+        self.assertEqual(by_id["b"]["tier"], 3)
+        self.assertIsNone(by_id["b"]["skill_hint"])
+
+    def test_clef_optional_bearer_key(self):
+        with mock.patch.object(route, "load_setting", side_effect={"JEV_CLEF_URL": "https://studio.ts.net:8447/v1/systemone"}.get):
+            _, headers_no_key, model = route.endpoint()
+            self.assertNotIn("Authorization", headers_no_key)
+            self.assertEqual(model, "clef-2")
+        with mock.patch.object(route, "load_setting", side_effect={"JEV_CLEF_URL": "https://studio.ts.net:8447/v1/systemone", "JEV_CLEF_KEY": "tok"}.get):
+            _, headers_with_key, _ = route.endpoint()
+            self.assertEqual(headers_with_key["Authorization"], "Bearer tok")
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "clef.key"
+            key_path.write_text("file-tok\n", encoding="utf-8")
+            with mock.patch.object(route, "load_setting", side_effect={
+                "JEV_CLEF_URL": "https://studio.ts.net:8447/v1/systemone",
+                "JEV_CLEF_KEY_FILE": str(key_path),
+            }.get):
+                _, headers_from_file, _ = route.endpoint()
+                self.assertEqual(headers_from_file["Authorization"], "Bearer file-tok")
+            with mock.patch.object(route, "load_setting", side_effect={
+                "JEV_CLEF_URL": "https://studio.ts.net:8447/v1/systemone",
+                "JEV_CLEF_KEY": "explicit-tok",
+                "JEV_CLEF_KEY_FILE": str(key_path),
+            }.get):
+                _, headers_override, _ = route.endpoint()
+                self.assertEqual(headers_override["Authorization"], "Bearer explicit-tok")
+
+    def test_clef_multi_hop_fallback_chain(self):
+        cases = [
+            (
+                {"JEV_CLEF_URL": "https://clef/v1/systemone", "JEV_LOCAL_URL": "http://local/v1/systemone", "TYPESAFE_API_KEY": "k"},
+                lambda url, _: "local" in url,
+                "local",
+                ["local"],
+            ),
+            (
+                {"JEV_CLEF_URL": "https://clef/v1/systemone", "JEV_LOCAL_URL": "http://local/v1/systemone", "TYPESAFE_API_KEY": "k"},
+                lambda url, _: False,
+                "typesafe",
+                ["typesafe"],
+            ),
+            (
+                {"JEV_CLEF_URL": "https://clef/v1/systemone", "TYPESAFE_API_KEY": "k"},
+                lambda url, _: False,
+                "typesafe",
+                ["typesafe"],
+            ),
+        ]
+        for settings, probe_fn, expected_provider, expected_asked in cases:
+            route.use_provider("clef")
+            asked = []
+
+            def ask(tasks):
+                asked.append(route.PROVIDER_NAME)
+                return {"answers": answers(STANDARD), "model": route.PROVIDER["model"]}
+
+            out = io.StringIO()
+            stdin = io.StringIO(json.dumps({"tasks": [{"id": "t", "brief": "do it"}]}))
+            with mock.patch.object(route, "load_setting", side_effect=settings.get), \
+                    mock.patch.object(route, "reachable", side_effect=probe_fn), \
+                    mock.patch.object(route, "ask_jev", side_effect=ask), \
+                    mock.patch.object(route, "installed_skills", return_value={}), \
+                    mock.patch("sys.stdin", stdin), contextlib.redirect_stdout(out):
+                self.assertEqual(route.main(), 0)
+            output = json.loads(out.getvalue())
+            self.assertEqual((output["provider"], output["source"], asked), (expected_provider, "jev", expected_asked))
 
 
 if __name__ == "__main__":

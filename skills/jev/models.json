@@ -22,6 +22,22 @@
       },
       "fallback_provider": "typesafe",
       "connect_timeout_seconds": 1.5
+    },
+    "clef": {
+      "url_env": "JEV_CLEF_URL",
+      "key_env_optional": "JEV_CLEF_KEY",
+      "model": "clef-2",
+      "max_choices": 255,
+      "one_question_per_request": false,
+      "joint_skill_hint": true,
+      "policy": {
+        "low_confidence_threshold": 0,
+        "frontier_coverage": 0.25,
+        "timeout_seconds": 8,
+        "request_attempts": 1
+      },
+      "fallback_provider": "local",
+      "connect_timeout_seconds": 1.5
     }
   },
   "tiers": [
@@ -132,7 +148,11 @@
       "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
       "antigravity": []
     },
-    "claude_only_kinds": ["review", "check", "critic", "advisor"]
+    "claude_only_kinds": ["review", "check", "critic", "advisor"],
+    "vendors": {
+      "agents": { "claude": "anthropic", "codex": "openai", "antigravity": "google" },
+      "model_prefixes": { "claude-": "anthropic", "gpt-": "openai", "gemini-": "google" }
+    }
   },
   "codex_fallback_generation": "6"
 }

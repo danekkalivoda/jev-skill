@@ -35,6 +35,7 @@ TypeSafe is the default. Set `JEV_PROVIDER` in the same shell profile to use ano
 | `typesafe` (default) | `TYPESAFE_API_KEY` | Jev |
 | `openrouter` | `OPENROUTER_API_KEY` | Jev, billed to your OpenRouter account |
 | `local` | `JEV_LOCAL_URL` | [nimble](https://ollama.com/library/nimble) on your own machine |
+| `clef` | `JEV_CLEF_URL` (and optional `JEV_CLEF_KEY` or `JEV_CLEF_KEY_FILE`) | [Cloudflare Clef-2](https://huggingface.co/Cloudflare/clef-2) on your own server |
 
 `JEV_LOCAL_URL` is the full address of a server that speaks the same System One API as Jev,
 for example `http://localhost:8080/v1/systemone`. No key is sent.
@@ -48,6 +49,8 @@ and each question gets 8 seconds. If local is down or fails and `TYPESAFE_API_KE
 The output and the log then say `"provider": "typesafe"`, and each decision's `reasons` says local was skipped.
 The numbers live in the `local` entry of `models.json` (`fallback_provider`, `connect_timeout_seconds`, `policy`).
 If there is no other provider to use, `route.py` returns the fallback tier and says why.
+
+`clef` sends all wave questions (including `skill_hint` across all installed skills via `joint_skill_hint`) in one `/v1/systemone` request, uses `frontier_coverage: 0.25`, and falls back along `clef -> local -> typesafe`. Any `<KEY_ENV>` can also be read from a `chmod 600` file pointed to by `<KEY_ENV>_FILE` so tokens never need to sit in shell profiles.
 
 ### Task fields
 
@@ -63,6 +66,7 @@ Each task has `id` and `brief`. These are optional:
 | `read_only` | `true` when the task changes no files. Can use its own agent settings. |
 | `browser` | `true` when the task needs verification in a browser (Aside, real clicks or drags, screenshots that must be read). Such a task stays on Claude (see [Agents](#agents)). |
 | `agent`, `agent_reason` | `claude`, `codex`, `antigravity`, or a user-defined agent name, and the reason the user asked for it. An explicit request wins over the settings. |
+| `reviews` | Dispatch ID of the work this task reviews. Used only with `agents.cross_vendor_review` (see [Reviews by another vendor](#reviews-by-another-vendor)); `spawn.py --reviews` fills it in. |
 
 ## Settings
 
@@ -134,14 +138,46 @@ Claude is the default. The `agents` section picks who runs the task after the ti
 | `claude_only.browser` | Tasks with `"browser": true` always stay on the `claude_only` agent, because custom and local agents get stuck on browser verification. Default `true`; `false` turns it off. |
 | `claude_only.agent` | Optional agent name or spec (same shape as a `tiers` entry) for `claude_only` exceptions instead of plain `claude`. Default unset (plain `claude`). |
 | `claude_only.min_tier` | Lowest tier for those kinds, for example `2` so reviews always run on Opus or Fable. Default none. A user `max_tier` still wins. This is the only agent setting that changes a tier. |
+| `topics` | Optional per-topic agent routing (`{"visual": {"agent": "codex", "model": "astra", "effort": "high"}}` or a shorthand agent name). Each topic must be active in `topics`. When Jev's topic score reaches the topic threshold, the task runs on that spec with `alternate: null` (after explicit task `agent` and `claude_only` rules). Default `{}`. |
 | `fallback` | `true` (default) enables quota alternates. `false` disables them. An agent name or spec sets the quota alternate, subject to the rules below. A built-in agent there (`codex`, `antigravity`, `claude`) applies to every agent, custom agents included; a custom agent only to Claude and Codex. |
 | `quota_chain` | Optional ordered fallback chain per agent/model (e.g. `{"claude:fable": [{"agent": "antigravity", "model": "gemini-4-carbon-high"}, {"agent": "claude", "model": "opus"}]}` or keyed by agent name) when a model hits its quota limit. `route.py` reads active exhaustion records from `~/.local/state/jev/quota.json` (override with `JEV_QUOTA_STATE`) and picks the first non-exhausted entry in the chain until the reset time passes, also exposing the next entry as `alternate`. Off (`{}`) by default; `false` disables it. Record exhaustion via `spawn.py --use-alternate [--until "<time>"]` or `route.py --mark-exhausted <agent> <model> [--until "<time>"]` (default 5 h); inspect with `--quota-status` or clear with `--clear-exhausted`. |
 | `second_opinion` | Optional read-only second opinion due after a task finishes, in addition to the normal Claude review (never replaces it). Object with `agent`, optional `model`/`effort`, and `when` (`{"min_tier": 3, "min_risky": 0.7}`); `false` turns it off. Default off. Skips `claude_only` kinds. |
+| `cross_vendor_review` | Optional reviewers from another vendor than the author of the reviewed work, see [Reviews by another vendor](#reviews-by-another-vendor). Default off; `false` turns it off. |
 
 A task that hits an exception or explicitly requests an agent has `alternate: null`. An explicit task `agent` beats the exceptions. Overriding an exception or naming an unknown agent adds a warning.
-The same keys in a project `.jev.json` win over the user file: `tiers` merge tier by tier, lists and `fallback` are replaced.
+The same keys in a project `.jev.json` win over the user file: `tiers`, `topics` and `quota_chain` merge per key, lists and `fallback` are replaced.
 
 Each decision has `agent`, `model`, `effort`, `alternate`, and `reasons`. Quota alternates default to Codex for Claude and to the tier's Claude model for Codex, Antigravity and custom agents. Set `"fallback": "antigravity"` to use Gemini Neon instead of Codex for Claude. Antigravity runs only as the interactive `agy` TUI in an Orca terminal; headless print mode (`agy -p`, `--print`, stream-json) is against Google's terms for third-party tools, so the skill never uses it. Claude uses Codex if `fallback` names a custom agent with a capacity limit.
+
+#### Reviews by another vendor
+
+A model tends to miss its own mistakes. With `cross_vendor_review`, a review started with `spawn.py --reviews <dispatchId>`
+(or a `route.py` task with `"reviews": "<dispatchId>"`) goes to a model from another vendor than the one that did the work. It is off until you list reviewers:
+
+```json
+{
+  "agents": {
+    "cross_vendor_review": {
+      "order": [
+        { "agent": "claude", "model": "opus" },
+        { "agent": "codex", "model": "sol", "effort": "high" }
+      ],
+      "by_author": {
+        "openai": [{ "agent": "antigravity", "model": "gemini-4-neon-high" }]
+      }
+    }
+  }
+}
+```
+
+- `order` lists reviewers, best first. The first one from another vendor than the author wins. One that is out of quota, down, or cannot do a browser task is skipped. The next usable one becomes `alternate`.
+- `by_author` (optional) replaces `order` for work by one vendor. An empty list means normal routing for that vendor.
+- When the whole list is out of quota, the `quota_chain` of the listed reviewers is tried, still without the author's vendor.
+- Vendors are `anthropic` (`claude`), `openai` (`codex`) and `google` (`antigravity`). The model name decides first (`claude-...`, `gpt-...`, `gemini-...`). Custom agents count as `local`; set `"vendor": "..."` on a custom agent to change that.
+- The author is read from the decision log (`decisions.jsonl`), so only work started by `spawn.py` on the same machine is known. When the author is unknown or no reviewer is usable, normal routing applies and `reasons` says why.
+- It beats `claude_only` kinds and topics, and `agents.topics`. An explicit `agent`, `--override-agent` and `claude_only.browser` beat it.
+- A custom reviewer that is full or down when the worker starts still follows its own `overflow` and `when_down`, which can lead back to the author's vendor.
+- A project `.jev.json` replaces the whole `cross_vendor_review` object.
 
 #### Configure for your subscriptions
 
@@ -213,6 +249,7 @@ This example assumes you have commands named `local-worker` for your local OpenA
 Only `launch` is required. Set `model` to optionally label the model in the decision. `launch` is the command prefix for Claude Code or a CLI that accepts `-p`. Keep credentials in the launcher environment since the decision log includes `launch`.
 Set `health_url` to enable a health check. Any HTTP response counts as up. The router checks each selected URL, including the `overflow` agent of a capped one, at most once per run and follows `when_down` on failure. Set `JEV_SKIP_AGENT_HEALTH=1` for offline tests.
 Set `max_concurrent` to emit a capacity limit and an `overflow` launch spec. Omitted `overflow` and `when_down` targets default to Claude at the selected tier.
+Set `"browser": false` on a custom agent that cannot handle browser tasks (default `true`): when `claude_only.browser` is off and a task has `"browser": true`, the router skips it to its `when_down` target.
 
 In Orca, start a custom agent with `python3 ~/.agents/skills/jev/spawn.py --agent <name> --worktree <selector> --task-title "SUB: ..." --spec-file <path> --tier <tier>` (`--item <n>` is optional). The helper checks health and available capacity, follows the configured fallbacks, and returns the actual agent and dispatch ID as JSON. Use `alternate` only for quota stops.
 

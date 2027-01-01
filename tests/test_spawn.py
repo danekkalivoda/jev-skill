@@ -65,11 +65,39 @@ class Spawn(unittest.TestCase):
         self.assertEqual(health.call_count, 2)
         count.assert_called_once_with(None, "here", "proxy")
 
-    def test_backend_host_keeps_port_only_for_loopback(self):
+    def test_502_from_proxy_triggers_when_down(self):
+        custom = {"local": {"health_url": "http://local.example.test/v1/models", "when_down": "proxy"},
+                  "proxy": {"launch": "proxy-worker"}}
+        spawn.route.backend_is_up.cache_clear()
+        self.addCleanup(spawn.route.backend_is_up.cache_clear)
+        with mock.patch.dict(spawn.os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(spawn.route.http.client, "HTTPConnection") as http:
+            http.return_value.getresponse.return_value.status = 502
+            name, reasons = spawn.select_agent("local", custom, None, "here")
+        self.assertEqual(name, "proxy")
+        self.assertEqual(reasons, [{"agent": "local", "why": "down", "next": "proxy"}])
+
+    def test_backend_host_keeps_port_for_all_hosts(self):
         self.assertEqual(spawn.backend_host("https://studio.example.ts.net:8443/v1/models"),
-                         "studio.example.ts.net")
+                         "studio.example.ts.net:8443")
         self.assertEqual(spawn.backend_host("http://127.0.0.1:8317/v1/models"), "127.0.0.1:8317")
         self.assertIsNone(spawn.backend_host(None))
+
+    def test_live_scan_matches_only_the_backend_endpoint(self):
+        uid = os.getuid()
+        output = "\n".join([
+            f"1 0 {uid} claude JEV_CLEF_URL=https://host:8447/api",
+            f"2 0 {uid} claude ANTHROPIC_BASE_URL=https://host:8447 JEV_CLEF_URL=https://host:8445",
+            f"3 0 {uid} claude ANTHROPIC_BASE_URL=https://host:84450",
+            f"4 0 {uid} claude ANTHROPIC_BASE_URL=https://host.example.test:8445",
+            f"5 0 {uid} claude ANTHROPIC_BASE_URL=https://HOST/proxy",
+            f"6 0 {uid} claude ANTHROPIC_BASE_URL=https://host:8445/v1 JEV_CLEF_URL=https://host:8447",
+        ])
+        with mock.patch.object(spawn.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=output)):
+            self.assertEqual(spawn.count_live_sessions("https://host:8445/health"), 1)
+            self.assertEqual(spawn.count_live_sessions("https://host/health"), 1)
+            self.assertEqual(spawn.count_live_sessions("https://host:443/health"), 1)
+            self.assertEqual(spawn.count_live_sessions("http://host/health"), 0)
 
     def test_live_scan_counts_one_per_session_and_ignores_other_processes(self):
         uid = os.getuid()
@@ -84,7 +112,7 @@ class Spawn(unittest.TestCase):
             f"  107    1 {uid} /bin/zsh -c curl https://studio.example.ts.net:8443/v1/models",
             "bad line",
         ])
-        self.assertEqual(spawn.parse_live_sessions(output, "studio.example.ts.net", uid), 2)
+        self.assertEqual(spawn.parse_live_sessions(output, "studio.example.ts.net:8443", uid), 2)
         self.assertEqual(spawn.parse_live_sessions(output, "127.0.0.1:8317", uid), 1)
 
     def test_live_scan_falls_back_when_ps_fails(self):
@@ -120,8 +148,54 @@ class Spawn(unittest.TestCase):
         with mock.patch.object(spawn, "orca", side_effect=results) as cli:
             self.assertEqual(spawn.start_worker(args, "custom", {"custom": {"launch": "custom-cli"}}), ("term_one", "ctx_one"))
         self.assertIn("custom-cli --permission-mode bypassPermissions", cli.call_args_list[0].args)
+        self.assertNotIn("--environment", cli.call_args_list[0].args)
         self.assertEqual(cli.call_args.args, ("orchestration", "worker-start", "--task-title", "SUB: task",
                                              "--spec-file", "/path/brief", "--item", "7", "--terminal", "term_one"))
+
+    def test_remote_owned_workers_fall_back_before_creating_a_terminal(self):
+        spec = self.log_file.with_suffix(".md")
+        spec.write_text("Read config")
+        custom = {"custom": {"launch": "custom-cli", "when_down": "codex", "max_concurrent": 1,
+                             "health_url": "https://host:8445/health"}}
+        status = {"runtime": {"capabilities": ["orchestration.federation.v1", "orchestration.remote-owned-workers.v1"]}}
+        with mock.patch.dict(spawn.os.environ, {"XDG_STATE_HOME": str(spec.parent)}), \
+                mock.patch.dict(spawn.route.AGENTS, {"custom": custom}), \
+                mock.patch.object(spawn.route, "backend_is_up") as health, \
+                mock.patch.object(spawn, "count_live_sessions", return_value=0) as live, \
+                mock.patch.object(spawn, "orca", side_effect=[status, {"dispatchId": "ctx_one"}]) as cli:
+            code, out, err = self._run_main([
+                "--worktree", "path:/repo", "--task-title", "SUB: read", "--spec-file", str(spec),
+                "--override-agent", "custom", "--override-model", "small", "--user-said", "use small", "--on", "m1",
+            ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cli.call_args_list[0].args, ("status", "--environment", "m1"))
+        self.assertIn("--on m1", " ".join(cli.call_args.args))
+        self.assertIn("--agent codex", " ".join(cli.call_args.args))
+        self.assertNotIn("--terminal", cli.call_args.args)
+        self.assertEqual(json.loads(out)["why"], "remote_terminal_unsupported")
+        health.assert_not_called()
+        live.assert_not_called()
+
+    def test_remote_terminal_uses_one_environment_including_cleanup(self):
+        args = argparse.Namespace(task_title="SUB: task", spec_file="/spec", worktree="path:/repo", on="m1")
+        custom = {"custom": {"launch": "custom-cli"}}
+        status = {"runtime": {"capabilities": ["orchestration.federation.v1"]}}
+        with mock.patch.object(spawn, "orca", return_value=status):
+            self.assertTrue(spawn.remote_accepts_terminal(args.on))
+        for exited in (False, True):
+            screen = {"source": "screen", "tail": ["❯ "], "status": "exited" if exited else "running"}
+            results = [{"terminal": {"handle": "term_one"}}, {}, {"terminal": screen}, {"dispatchId": "ctx_one"}]
+            with mock.patch.object(spawn, "orca", side_effect=results) as cli:
+                if exited:
+                    with self.assertRaisesRegex(RuntimeError, "exited"):
+                        spawn.start_worker(args, "custom", custom)
+                else:
+                    spawn.start_worker(args, "custom", custom)
+                    self.assertIn("--on m1 --terminal term_one --worktree path:/repo", " ".join(cli.call_args.args))
+            calls = [call.args for call in cli.call_args_list if call.args[0] == "terminal"]
+            self.assertEqual([call[1] for call in calls], ["create", "wait", "read"] + (["close"] if exited else []))
+            for call in calls:
+                self.assertIn("--environment m1", " ".join(call))
 
     def test_builtin_fallback_uses_selected_tier(self):
         args = argparse.Namespace(task_title="SUB: task", spec_file="/path/brief", item=None, tier=0, worktree="current")
@@ -383,6 +457,52 @@ class Spawn(unittest.TestCase):
             self.assertFalse(logged["use_alternate"])
             self.assertFalse(logged["override"])
 
+    def test_exclusions_forward_reviews_and_log_effective_topics(self):
+        spec = self.log_file.with_suffix(".md")
+        spec.write_text("Review the change.")
+        author = {"source": "spawn", "dispatchId": "ctx_work", "actual": {"agent": "claude"}, "topics": ["security"]}
+        self.log_file.write_text(json.dumps(author) + "\n")
+        data = {"tier:t1": {"score": 1, "confidence": 0.8, "probabilities": {"1": 1}},
+                "risky:t1": {"noul": 0.1}, "unclear:t1": {"noul": 0.1},
+                "topic:visual:t1": {"noul": 0.9}, "topic:security:t1": {"noul": 0.1}}
+        with mock.patch.dict(spawn.route.AGENTS, {"configured": True, "default": "codex",
+                                                  "exclude_vendors": {"security": ["openai"]}}), \
+                mock.patch.object(spawn.route, "TOPICS", {"security": (1, "security"), "visual": (1, "design")}), \
+                mock.patch.object(spawn.route, "ask_jev", return_value={"answers": data, "model": "m"}), \
+                mock.patch.object(spawn.route, "installed_skills", return_value={}), \
+                mock.patch.object(spawn, "orca", return_value={"dispatchId": "ctx_review"}):
+            code, _, err = self._run_main(["--worktree", "current", "--task-title", "SUB: review",
+                                           "--spec-file", str(spec), "--brief", "Review", "--reviews", "ctx_work"])
+        self.assertEqual(code, 0, err)
+        _, routed, logged = map(json.loads, self.log_file.read_text().splitlines())
+        self.assertEqual(routed["tasks"][0]["reviews"], "ctx_work")
+        self.assertEqual(logged["actual"]["agent"], "claude")
+        self.assertEqual(logged["topics"], ["security", "visual"])
+        self.assertEqual(spawn.route.find_author("ctx_review")["topics"], ["security", "visual"])
+
+    def test_excluded_down_and_overflow_targets_block_start(self):
+        with mock.patch.dict(os.environ, {"JEV_SKIP_AGENT_HEALTH": "0"}), \
+                mock.patch.object(spawn.route, "backend_is_up", return_value=False), \
+                mock.patch.object(spawn, "count_used", return_value=1):
+            for config in ({"health_url": "http://local.test", "when_down": "codex"},
+                           {"max_concurrent": 1, "overflow": "codex"}):
+                with self.assertRaisesRegex(RuntimeError, "excluded vendor"):
+                    spawn.select_agent("a", {"a": config}, None, "here", {"openai"})
+
+    def test_remote_fallback_cannot_spill_to_excluded_vendor(self):
+        spec = self.log_file.with_suffix(".md")
+        spec.write_text("Run task.")
+        decision = {"agent": "studio", "tier": 1, "excluded_vendors": ["openai"]}
+        with mock.patch.dict(spawn.route.AGENTS, {"custom": {"studio": {"when_down": "codex"}}}), \
+                mock.patch.object(spawn.route, "route_tasks", return_value={"decisions": [decision]}), \
+                mock.patch.object(spawn, "remote_accepts_terminal", return_value=False), \
+                mock.patch.object(spawn, "start_worker") as start:
+            code, _, err = self._run_main(["--worktree", "current", "--task-title", "SUB: test", "--on", "remote",
+                                           "--spec-file", str(spec), "--brief", "Run task"])
+        self.assertEqual(code, 1)
+        self.assertIn("excluded vendor", err)
+        start.assert_not_called()
+
     def test_reviews_flag_logged_without_affecting_routing(self):
         with tempfile.TemporaryDirectory() as tmp:
             spec = Path(tmp) / "spec.md"
@@ -404,6 +524,30 @@ class Spawn(unittest.TestCase):
             logged = json.loads(self.log_file.read_text(encoding="utf-8").strip())
             self.assertEqual(logged["dispatchId"], "ctx_rev")
             self.assertEqual(logged["reviews"], "ctx_work123")
+
+    def test_reviews_flag_picks_other_vendor_when_configured_and_override_wins(self):
+        author = {"source": "spawn", "dispatchId": "ctx_work", "actual": {"agent": "claude", "model": "opus", "effort": None}}
+        self.log_file.write_text(json.dumps(author) + "\n", encoding="utf-8")
+        codex = {"agent": "codex", "model": "gpt-6-sol", "effort": "high"}
+        answers = {"tier:t1": {"score": 1.0, "confidence": 0.8, "probabilities": {"1": 1.0}}, "risky:t1": {"noul": 0.1}, "unclear:t1": {"noul": 0.1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("GOAL: review work\n", encoding="utf-8")
+            base = ["--worktree", "current", "--task-title", "SUB: review", "--spec-file", str(spec), "--reviews", "ctx_work", "--dry-run"]
+            review = {"order": [{"agent": "claude", "model": "opus", "effort": None}, codex], "by_author": {}}
+            with mock.patch.dict(spawn.route.AGENTS, {"configured": True, "cross_vendor_review": review}), \
+                    mock.patch.object(spawn.route, "endpoint", return_value=("http://x", {}, "m")), \
+                    mock.patch.object(spawn.route, "installed_skills", return_value={}), \
+                    mock.patch.object(spawn.route, "ask_jev", return_value={"answers": answers, "model": "m"}):
+                code, out, err = self._run_main([*base, "--brief", "Review auth patch", "--kind", "review"])
+                self.assertEqual(code, 0, err)
+                picked = json.loads(out)
+                code, out, err = self._run_main([*base, "--override-agent", "claude", "--override-model", "fable", "--user-said", "use fable"])
+                self.assertEqual(code, 0, err)
+                override = json.loads(out)
+        self.assertEqual((picked["agent"], picked["model"], picked["effort"]), ("codex", "gpt-6-sol", "high"))
+        self.assertTrue(any("ctx_work was written by claude" in r for r in picked["reasons"]))
+        self.assertEqual((override["agent"], override["model"]), ("claude", "fable"))
 
     def test_log_write_failure_does_not_stop_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,3 +610,42 @@ class Spawn(unittest.TestCase):
                     spawn.main(["--worktree", "current", "--task-title", "SUB: hard",
                                 "--spec-file", str(spec), "--brief", "Hard task", "--until", "3h"])
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_nested_worker_guard_respects_setting_and_bot_token(self):
+        self.assertFalse(spawn.is_nested_worker({}))
+        self.assertFalse(spawn.is_nested_worker({"ORCA_TERMINAL_HANDLE": "term_manual"}))
+        self.assertTrue(spawn.is_nested_worker({"ORCA_TERMINAL_HANDLE": "structworker_abc"}))
+        self.assertTrue(spawn.is_nested_worker({"ORCA_TERMINAL_HANDLE": "term_1", "JEV_WORKER": "1"}))
+        self.assertFalse(spawn.is_nested_worker({
+            "ORCA_BOT_TOOLS_TOKEN": "tok",
+            "ORCA_TERMINAL_HANDLE": "structworker_abc",
+            "JEV_WORKER": "1",
+        }))
+
+        spec = self.log_file.with_suffix(".md")
+        spec.write_text("Fix bug\n", encoding="utf-8")
+        # Blocked inside a worker when allow_nested_workers is False
+        with mock.patch.dict(spawn.route.AGENTS, {"allow_nested_workers": False}), \
+                mock.patch.dict(spawn.os.environ, {"ORCA_TERMINAL_HANDLE": "structworker_abc"}, clear=False):
+            env_without_bot = {k: v for k, v in spawn.os.environ.items() if k != "ORCA_BOT_TOOLS_TOKEN"}
+            with mock.patch.dict(spawn.os.environ, env_without_bot, clear=True):
+                code, out, err = self._run_main([
+                    "--worktree", "current", "--task-title", "SUB: nested",
+                    "--spec-file", str(spec), "--brief", "Fix bug", "--dry-run",
+                ])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("nested Orca workers are disabled", err)
+
+        # Allowed by default (allow_nested_workers=True) and custom launch stays unchanged
+        with mock.patch.dict(spawn.route.AGENTS, {"allow_nested_workers": True}):
+            self.assertEqual(
+                spawn.custom_launch_command({"launch": "custom-cli"}),
+                "custom-cli --permission-mode bypassPermissions",
+            )
+        # When allow_nested_workers=False, custom worker gets JEV_WORKER=1 marker
+        with mock.patch.dict(spawn.route.AGENTS, {"allow_nested_workers": False}):
+            self.assertEqual(
+                spawn.custom_launch_command({"launch": "custom-cli"}),
+                "JEV_WORKER=1 custom-cli --permission-mode bypassPermissions",
+            )

@@ -61,25 +61,19 @@ def count_running(state: sqlite3.Connection, host: str, agent: str) -> int:
     return running
 
 
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
-
-
 def backend_host(health_url: str | None) -> str | None:
-    # The string that identifies this backend in a process environment: the host name,
-    # plus the port for loopback hosts, which are too generic on their own.
+    # Health and inference URLs can have different paths on the same endpoint.
     if not health_url:
         return None
     try:
         url = urllib.parse.urlsplit(health_url)
         host = (url.hostname or "").lower()
-        port = url.port
+        port = url.port or {"http": 80, "https": 443}.get(url.scheme)
     except ValueError:
         return None
-    if not host:
+    if not host or port is None:
         return None
-    if host in LOOPBACK_HOSTS and port:
-        return f"{host}:{port}"
-    return host
+    return f"{host}:{port}"
 
 
 def parse_live_sessions(output: str, host: str, uid: int) -> int:
@@ -89,9 +83,12 @@ def parse_live_sessions(output: str, host: str, uid: int) -> int:
     sessions = {}
     for line in output.splitlines():
         fields = line.split(None, 3)
-        if len(fields) < 4 or fields[2] != str(uid) or host not in fields[3]:
+        if len(fields) < 4 or fields[2] != str(uid):
             continue
         if os.path.basename(fields[3].split(None, 1)[0]) != "claude":
+            continue
+        base = re.search(r"\sANTHROPIC_BASE_URL=(\S+)", fields[3])
+        if not base or backend_host(base[1]) != host:
             continue
         try:
             sessions[int(fields[0])] = int(fields[1])
@@ -124,7 +121,8 @@ def count_used(state: sqlite3.Connection, host: str, agent: str, config: dict) -
     return max(tracked, live) if live is not None else tracked
 
 
-def select_agent(name: str, custom: dict, state: sqlite3.Connection, host: str) -> tuple[str, list[dict]]:
+def select_agent(name: str, custom: dict, state: sqlite3.Connection, host: str,
+                 excluded_vendors: set[str] | None = None) -> tuple[str, list[dict]]:
     reasons = []
     visited = set()
     while name in custom:
@@ -140,19 +138,33 @@ def select_agent(name: str, custom: dict, state: sqlite3.Connection, host: str) 
             reason, target = "overflow", config.get("overflow", "claude")
         else:
             break
+        if excluded_vendors and route.is_excluded(target, None, excluded_vendors, custom):
+            raise RuntimeError(f"{name} {reason}: fallback to {target} can use an excluded vendor")
         reasons.append({"agent": name, "why": reason, "next": target})
         name = target
     return name, reasons
 
 
-def wait_for_prompt(handle: str) -> None:
+def remote_accepts_terminal(server: str) -> bool:
+    # Federated starts can attach to a terminal. Remote-owned workers require
+    # a fresh agent and reject --on with --terminal before dispatch.
+    try:
+        runtime = orca("status", "--environment", server).get("runtime", {})
+    except (OrcaError, OSError, subprocess.TimeoutExpired):
+        return False
+    capabilities = runtime.get("capabilities") or []
+    return ("orchestration.federation.v1" in capabilities
+            and "orchestration.remote-owned-workers.v1" not in capabilities)
+
+
+def wait_for_prompt(handle: str, *environment: str) -> None:
     deadline = time.monotonic() + 60
     while (remaining := deadline - time.monotonic()) > 0:
         result = orca("terminal", "wait", "--terminal", handle, "--for", "tui-idle",
-                      "--timeout-ms", str(max(1, int(remaining * 1000))))
+                      "--timeout-ms", str(max(1, int(remaining * 1000))), *environment)
         if result.get("timedOut"):
             break
-        screen = orca("terminal", "read", "--terminal", handle, "--screen", "--limit", "40")["terminal"]
+        screen = orca("terminal", "read", "--terminal", handle, "--screen", "--limit", "40", *environment)["terminal"]
         if screen.get("status") == "exited":
             raise RuntimeError(f"terminal {handle} exited before the agent prompt appeared")
         if screen.get("source") == "screen" and any(
@@ -189,22 +201,39 @@ def build_dispatch_args(args: argparse.Namespace, name: str, model: str | None =
         dispatch_args += ["--agent", name]
         if model:
             dispatch_args += ["--model", model]
+    if terminal is None or getattr(args, "on", None):
         dispatch_args += ["--worktree", args.worktree]
     return dispatch_args
+
+
+def is_nested_worker(env: dict[str, str] | os._Environ[str] | None = None) -> bool:
+    """True when running inside a supervised Orca worker (never a bot/lead or manual terminal)."""
+    src = os.environ if env is None else env
+    if (src.get("ORCA_BOT_TOOLS_TOKEN") or "").strip():
+        return False
+    handle = (src.get("ORCA_TERMINAL_HANDLE") or "").strip()
+    return handle.startswith("structworker_") or (src.get("JEV_WORKER") or "").strip() == "1"
+
+
+def custom_launch_command(spec: dict) -> str:
+    prefix = "JEV_WORKER=1 " if not route.AGENTS.get("allow_nested_workers", True) else ""
+    return f"{prefix}{spec['launch']} --permission-mode bypassPermissions"
 
 
 def start_worker(args: argparse.Namespace, name: str, custom: dict,
                  model: str | None = None, effort: str | None = None, tier: int | None = None) -> tuple[str | None, str]:
     handle = None
     if name in custom:
-        command = custom[name]["launch"] + " --permission-mode bypassPermissions"
-        terminal = orca("terminal", "create", "--worktree", args.worktree, "--title", args.task_title, "--command", command)
+        command = custom_launch_command(custom[name])
+        environment = ["--environment", args.on] if getattr(args, "on", None) else []
+        terminal = orca("terminal", "create", "--worktree", args.worktree, "--title", args.task_title,
+                        "--command", command, *environment)
         handle = terminal["terminal"]["handle"]
         try:
-            wait_for_prompt(handle)
+            wait_for_prompt(handle, *environment)
         except (RuntimeError, OSError, KeyError, subprocess.TimeoutExpired) as error:
             try:
-                orca("terminal", "close", "--terminal", handle, "--tab")
+                orca("terminal", "close", "--terminal", handle, "--tab", *environment)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as close_error:
                 raise RuntimeError(f"{error}; could not close {handle}: {close_error}") from error
             raise
@@ -264,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--on", metavar="SERVER", help="Remote Orca server for worker-start")
     parser.add_argument("--use-alternate", action="store_true", help="Re-route, record quota exhaustion, and start decision['alternate'] (usage-limit retry only)")
     parser.add_argument("--until", help="Quota reset time for --use-alternate (e.g. '3pm', '5h', ISO-8601; default 5h)")
-    parser.add_argument("--reviews", metavar="DISPATCH_ID", help="Dispatch ID of the work this worker reviews/checks (logged only)")
+    parser.add_argument("--reviews", metavar="DISPATCH_ID", help="Dispatch ID of the work this worker reviews/checks (logged; also picks the reviewer when agents.cross_vendor_review is set)")
     parser.add_argument("--override-agent", help="Explicit agent named by the user (requires --override-model and --user-said)")
     parser.add_argument("--override-model", help="Explicit model named by the user (requires --override-agent and --user-said)")
     parser.add_argument("--user-said", help="Quote of the user's words naming the model (required with --override-*)")
@@ -282,6 +311,7 @@ def log_spawn(
     reasons: list[str],
     dispatch_id: str | None,
     is_override: bool,
+    topics: list[str] | None = None,
 ) -> None:
     entry: dict = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -300,6 +330,8 @@ def log_spawn(
     }
     if args.item is not None:
         entry["item"] = args.item
+    if topics:
+        entry["topics"] = topics
     if is_override:
         entry["user_said"] = args.user_said.strip()
     reviews = (args.reviews or "").strip()
@@ -314,6 +346,10 @@ def log_spawn(
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not route.AGENTS.get("allow_nested_workers", True) and is_nested_worker():
+        print("spawn.py: nested Orca workers are disabled (agents.allow_nested_workers=false); "
+              "ask your coordinator instead of starting another worker", file=sys.stderr)
+        return 1
     if not args.spec_file.is_file():
         parser.error(f"spec file does not exist: {args.spec_file}")
     spec_path = args.spec_file.resolve()
@@ -372,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.min_tier is not None:
             task["min_tier"] = args.min_tier
             task["min_tier_reason"] = args.min_tier_reason.strip()
+        if (args.reviews or "").strip() and (route.AGENTS.get("cross_vendor_review") or route.AGENTS.get("exclude_vendors")):
+            task["reviews"] = args.reviews.strip()
         routed = route.route_tasks([task])
         decision = routed["decisions"][0]
         reasons = list(decision.get("reasons") or [])
@@ -408,11 +446,30 @@ def main(argv: list[str] | None = None) -> int:
             effort = decision.get("effort")
         hint_name = skill_hint_name(decision.get("skill_hint"))
 
+    excluded_vendors = set((decision or {}).get("excluded_vendors", []))
+    topics = (decision or {}).get("matched_topics")
+    chain: list[dict] = []
+    if args.on and agent in custom and not remote_accepts_terminal(args.on):
+        # Skip local capacity checks and never leave an unattached remote terminal.
+        skipped = set()
+        while agent in custom:
+            skipped.add(agent)
+            target = custom[agent].get("when_down", custom[agent].get("overflow", "claude"))
+            if target in skipped:
+                target = "claude"
+            if route.is_excluded(target, None, excluded_vendors, custom):
+                print(f"spawn.py: remote fallback to {target} can use an excluded vendor", file=sys.stderr)
+                return 1
+            chain.append({"agent": agent, "why": "remote_terminal_unsupported", "next": target})
+            reasons.append(f"{agent}: --on {args.on} cannot reuse --terminal, using {target}")
+            agent = target
+        model, effort = builtin_model_effort(agent, tier if tier is not None else 1)
+
     if args.dry_run:
         if agent in custom:
             final_model = model or custom[agent].get("model")
             preview: object = {
-                "terminal_create": custom[agent]["launch"] + " --permission-mode bypassPermissions",
+                "terminal_create": custom_launch_command(custom[agent]),
                 "worker_start": ["orca", *build_dispatch_args(args, agent, terminal="<handle>")],
             }
         else:
@@ -422,10 +479,11 @@ def main(argv: list[str] | None = None) -> int:
             args,
             requested=requested,
             actual={"agent": agent, "model": final_model, "effort": effort},
-            chain=[],
+            chain=chain,
             reasons=reasons,
             dispatch_id=None,
             is_override=is_override,
+            topics=topics,
         )
         print(json.dumps({
             "dry_run": True,
@@ -444,7 +502,6 @@ def main(argv: list[str] | None = None) -> int:
     if decision is not None:
         append_skill_hint(spec_path, decision.get("skill_hint"))
 
-    chain: list[dict] = []
     final_agent = agent
     final_model = model
     final_effort = effort
@@ -459,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
                 state.execute("CREATE TABLE IF NOT EXISTS workers (host TEXT, agent TEXT, dispatch TEXT, PRIMARY KEY (host, dispatch))")
                 # Serialize count and start across concurrent helpers so they cannot claim the same slot.
                 state.execute("BEGIN IMMEDIATE")
-                final_agent, chain = select_agent(agent, custom, state, host)
+                final_agent, chain = select_agent(agent, custom, state, host, excluded_vendors)
                 if final_agent != agent:
                     for step in chain:
                         reasons.append(f"{step['agent']} {step['why']} -> {step['next']}")
@@ -487,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
         reasons=reasons,
         dispatch_id=dispatch,
         is_override=is_override,
+        topics=topics,
     )
     print(json.dumps({
         "agent": final_agent,
