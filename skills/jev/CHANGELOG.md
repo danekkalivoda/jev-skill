@@ -2,6 +2,15 @@
 
 All notable changes to the jev skill. Newest first.
 
+## Unreleased
+
+### 1.10.0
+
+- Add Gemini 4 Hydrogen low, medium, high and xhigh as explicit Antigravity choices. Keep all Neon defaults.
+- Support weighted lists of agent/model/effort specs in individual tiers and custom `when_down` and `overflow` targets. Set shared ratios with `agents.weights`. Decisions include the eligible `weighted_pool` and an in-pool alternate. Empty pools escalate.
+- Plan smooth weighted round-robin per tier and eligible set in memory. Only real launches reserve a turn in `balance.sqlite3`. Failed launches refund it. Quota updates now use a file lock.
+- Add `spawn.py --use-alternate --failed-dispatch <id>` to mark the actual worker that hit its quota. Automatic matching uses prior spawn logs, including the worktree and brief hash when available.
+
 ## 1.9.0
 
 - Add optional `agents.exclude_vendors` per active topic across routing, reviews, quota alternatives, custom fallbacks and second opinions. Decisions expose `matched_topics` and `excluded_vendors` when nonempty. Spawn logs retain matched topics for linked reviews. Missing scores without an inherited match warn and leave that rule inactive.

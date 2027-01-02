@@ -66,7 +66,7 @@ python3 ~/.agents/skills/jev/spawn.py \
 ```
 - `spawn.py` routes the brief via `route.py`, uses the decided `agent`, `model` and `effort`, appends `Suggested skill: <skill_hint>` to `--spec-file` when present, handles health/capacity/overflow and terminal readiness for custom agents, prints `agent`, `model`, `reasons` and `dispatchId` as JSON, and appends a `{"source": "spawn", ...}` entry to `decisions.jsonl` (recording `dispatchId`, `requested` vs `actual` agent/model, overflow/down `chain`, `use_alternate`, `override`/`user_said`, `reviews`, and `dry_run`). Pass `--reviews <dispatchId>` on review/check workers to link them to the reviewed work. It is always logged. When the user set `agents.cross_vendor_review`, it also picks a reviewer from another vendor than the author (`reasons` says which and why), so always pass it on a review. In `route.py` input the same field is `"reviews": "<dispatchId>"`.
 - If Jev returns `clarify_first: true` or `escalate_to_user: true`, `spawn.py` starts nothing, prints why, and exits non-zero.
-- **Usage-limit retry (`--use-alternate`):** re-run `spawn.py` with the same brief and `--use-alternate` (plus optional `--until "<time>"` from a `"try again at ..."` / `"resets ..."` message; default 5 h). It records the exhausted agent/model in `~/.local/state/jev/quota.json` and starts `decision["alternate"]` (fails clearly if `alternate` is `null`). Because the limit is saved across sessions, later calls automatically pick the next model in `agents.quota_chain` until reset — use `--use-alternate` once per quota hit, then run `spawn.py` normally for remaining tasks. Use only after a subscription/quota limit, never for a launch error.
+- **Usage-limit retry**. Repeat the same brief with `--use-alternate --failed-dispatch <dispatchId>` and optionally `--until "<time>"` (default 5 h). Use the ID of the worker that hit its quota. Without an ID, `spawn.py` looks for the last matching real launch in `decisions.jsonl`. A weighted retry needs a match. It records the actual exhausted agent/model in `quota.json` and picks an eligible replacement. Use once per quota hit, never for a launch error.
 - **User-named model override:** only when the user explicitly names a model, pass `--override-agent <A> --override-model <M> --user-said "<quote>"` (all three required). It skips routing and logs the override to `decisions.jsonl`.
 - A `max_concurrent` cap on custom agents counts every live Claude session on that backend, however it was started, so never start such a session outside `spawn.py`, and close finished custom-agent terminals (below) or they keep occupying a slot.
 
@@ -166,7 +166,7 @@ If you notice you are doing a task's real work, stop and delegate it.
   Models are named by family only, never by version:
   Claude aliases (`haiku`, `sonnet`, `opus`, `fable`) always mean the newest version,
   and Codex families (`luna`, `sol`, `astra`) resolve to the newest listed `gpt-N-<family>` in `~/.codex/models_cache.json`.
-  Antigravity models are full ids (for example `gemini-4-neon-<level>`, `gemini-4-carbon-<level>`). `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`, and `agents.topics` can map individual active weighted topics to their own agent/model/effort spec (applied after explicit `agent` and `claude_only` rules).
+  Antigravity models are full ids such as `gemini-4-neon-high`, `gemini-4-carbon-high` or `gemini-4-hydrogen-high`. Hydrogen supports `low`, `medium`, `high` and `xhigh`. Neon remains the default. `agents.claude_only.agent` can redirect `claude_only` exceptions (browser, reviews, topics) to a specific agent/model spec instead of plain `claude`, and `agents.topics` can map individual active weighted topics to their own agent/model/effort spec (applied after explicit `agent` and `claude_only` rules).
   Use the model `route.py` prints; do not substitute a version you remember. For custom agents, the configured `launch` selects the model.
 
 ## Configure for your subscriptions
@@ -176,3 +176,20 @@ If you notice you are doing a task's real work, stop and delegate it.
 - **Codex only:** `{"agents": {"default": "codex", "claude_only": {"agent": "codex"}, "fallback": false}}`.
 - **Antigravity only:** `{"agents": {"default": "antigravity", "claude_only": {"agent": {"agent": "antigravity", "model": "gemini-4-neon-high"}}, "fallback": false}}`.
 - **Mix:** set `agents.tiers` per tier (e.g. `codex` on 0-1, `claude` on 2-3) and `agents.fallback` to your backup subscription.
+
+Each tier can also split work across subscriptions. This example shares tier 1 in a 50/30/20 ratio.
+
+```json
+{"agents": {
+  "weights": {"claude": 50, "codex": 30, "antigravity": 20},
+  "tiers": {"1": [
+    {"agent": "claude", "model": "sonnet", "effort": "medium"},
+    {"agent": "codex", "model": "sol", "effort": "medium"},
+    {"agent": "antigravity", "model": "gemini-4-hydrogen-medium"}
+  ]}
+}}
+```
+
+- A tier accepts a list or `{"pool": [...], "weights": {...}}`. An item's integer `weight` overrides pool weights, then `agents.weights`. The default is 1 and 0 disables the item. A project replaces the entire `agents.weights` map.
+- For Studio on tier 0, set `agents.tiers["0"]` to `"studio"` and put the tier 0 list in both `agents.custom.studio.when_down` and `overflow`. Studio starts leave the cloud shares unchanged.
+- Each tier rotates independently over eligible models. Pools supply their own `alternate` even with `fallback: false`. If none can run, stop and report the escalation. Only real launches count. Planning and `--dry-run` preview the rotation in `~/.local/state/jev/balance.sqlite3`.

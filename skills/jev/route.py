@@ -24,6 +24,7 @@ Stdlib only, so it runs the same under Claude Code, Codex, or any other agent.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import http.client
 import json
 import os
@@ -36,7 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -78,7 +79,7 @@ def load_key(name: str) -> str | None:
     return None
 
 
-AGENT_KEYS = {"default", "tiers", "read_only", "claude_only", "topics", "fallback", "custom", "second_opinion", "quota_chain", "allow_nested_workers", "cross_vendor_review", "exclude_vendors"}
+AGENT_KEYS = {"default", "tiers", "weights", "read_only", "claude_only", "topics", "fallback", "custom", "second_opinion", "quota_chain", "allow_nested_workers", "cross_vendor_review", "exclude_vendors"}
 AGENT_SPEC_KEYS = {"agent", "model", "effort"}
 BUILTIN_AGENTS = ("claude", "codex", "antigravity")
 CUSTOM_AGENT_KEYS = {"launch", "model", "health_url", "max_concurrent", "overflow", "when_down", "browser", "vendor"}
@@ -98,7 +99,7 @@ def merge_agents(base: dict, new: dict) -> None:
             base[key] = value
 
 
-def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
+def parse_custom_agents(raw: object, warnings: list[str], weights: dict | None = None) -> dict:
     if not isinstance(raw, dict):
         warnings.append("agents.custom must be an object")
         return {}
@@ -151,6 +152,8 @@ def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
                 target = raw[name][link]
                 if target in names:
                     spec[link] = target
+                elif is_pool(target):
+                    spec[link] = parse_pool(target, f"agents.custom.{name}.{link}", names, weights, warnings)
                 else:
                     warnings.append(f"agents.custom.{name}.{link}: unknown agent {target!r}")
         visited = set()
@@ -159,6 +162,8 @@ def parse_custom_agents(raw: object, warnings: list[str]) -> dict:
             while name in custom and name not in visited and name not in path:
                 path[name] = len(path)
                 name = custom[name].get(link, "claude")
+                if isinstance(name, dict):
+                    name = None
             if name in path:
                 cycle = list(path)[path[name]:]
                 warnings.append(f"agents.custom: {link} cycle ({' -> '.join([*cycle, name])})")
@@ -225,7 +230,49 @@ def parse_agent_spec(value, label: str, default_agent: str, names: tuple[str, ..
     return {"agent": agent, "model": model, "effort": effort}
 
 
-def parse_agent_tiers(raw, label: str, default_agent: str, names: tuple[str, ...], warnings: list[str]) -> dict[int, dict]:
+def is_pool(value) -> bool:
+    return isinstance(value, list) or isinstance(value, dict) and "pool" in value
+
+
+def parse_weights(raw, label: str, warnings: list[str]) -> dict:
+    if not isinstance(raw, dict):
+        warnings.append(f"{label} must be an object")
+        return {}
+    weights = {}
+    for name, weight in raw.items():
+        if type(weight) is int and weight >= 0:
+            weights[name] = weight
+        else:
+            warnings.append(f"{label}.{name} must be a non-negative integer")
+    return weights
+
+
+def parse_pool(raw, label: str, names: tuple[str, ...], weights: dict | None, warnings: list[str]) -> dict:
+    """Keep even an empty pool strict, so invalid entries cannot enable an unrelated default."""
+    local = dict(weights or {})
+    if isinstance(raw, dict):
+        local.update(parse_weights(raw.get("weights", {}), f"{label}.weights", warnings))
+        raw = raw["pool"]
+    pool = []
+    for i, item in enumerate(raw if isinstance(raw, list) else []):
+        where = f"{label}[{i}]"
+        if not isinstance(item, dict) or "agent" not in item:
+            warnings.append(f"{where} must be an object with an agent")
+            continue
+        spec = parse_agent_spec({k: v for k, v in item.items() if k != "weight"}, where, "claude", names, warnings)
+        if spec:
+            weight = item.get("weight", local.get(spec["agent"], 1))
+            if type(weight) is not int or weight < 0:
+                warnings.append(f"{where}.weight must be a non-negative integer")
+            elif weight:
+                pool.append({**spec, "weight": weight})
+    if not pool:
+        warnings.append(f"{label} needs a non-empty pool with positive weights")
+    return {"pool": pool}
+
+
+def parse_agent_tiers(raw, label: str, default_agent: str, names: tuple[str, ...], warnings: list[str],
+                      weights: dict | None = None) -> dict[int, dict]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -236,7 +283,10 @@ def parse_agent_tiers(raw, label: str, default_agent: str, names: tuple[str, ...
         if not (isinstance(key, str) and key.isdigit() and int(key) < len(CONFIG["tiers"])):
             warnings.append(f"{label}: tier key {key} is not a tier number 0-{len(CONFIG['tiers']) - 1}")
             continue
-        spec = parse_agent_spec(value, f"{label}: tier {key}", default_agent, names, warnings)
+        if is_pool(value):
+            spec = parse_pool(value, f"{label}: tier {key}", names, weights, warnings)
+        else:
+            spec = parse_agent_spec(value, f"{label}: tier {key}", default_agent, names, warnings)
         if spec:
             tiers[int(key)] = spec
     return tiers
@@ -343,6 +393,9 @@ def is_excluded(agent_name: str, model_name: str | None, excluded_vendors: set[s
     seen = set()
     while pending:
         name, model = pending.pop()
+        if is_pool(name):
+            # Weighted links filter each destination at selection time.
+            continue
         backend = custom.get(name, {})
         if vendor_of(name, model or backend.get("model"), custom) in excluded_vendors:
             return True
@@ -458,7 +511,10 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
     agents["configured"] = True
     for key in raw.keys() - AGENT_KEYS:
         warnings.append(f"agents: unknown key {key}")
-    agents["custom"] = parse_custom_agents(raw.get("custom", {}), warnings)
+    weights = parse_weights(raw.get("weights", {}), "agents.weights", warnings)
+    if weights:
+        agents["weights"] = weights
+    agents["custom"] = parse_custom_agents(raw.get("custom", {}), warnings, weights)
     names = (*BUILTIN_AGENTS, *agents["custom"])
     default_agent = "claude"
     if "default" in raw:
@@ -466,10 +522,10 @@ def parse_agents(raw: dict, topics: dict, warnings: list[str]) -> dict:
         if spec:
             default_agent = spec["agent"]
             agents["default"] = spec if isinstance(raw["default"], dict) else default_agent
-    agents["tiers"] = parse_agent_tiers(raw.get("tiers"), "agents.tiers", default_agent, names, warnings)
+    agents["tiers"] = parse_agent_tiers(raw.get("tiers"), "agents.tiers", default_agent, names, warnings, weights)
     read_only = raw.get("read_only", {})
     if isinstance(read_only, dict) and not AGENT_SPEC_KEYS.intersection(read_only):
-        agents["read_only_tiers"] = parse_agent_tiers(read_only.get("tiers"), "agents.read_only.tiers", default_agent, names, warnings)
+        agents["read_only_tiers"] = parse_agent_tiers(read_only.get("tiers"), "agents.read_only.tiers", default_agent, names, warnings, weights)
     else:
         spec = parse_agent_spec(read_only, "agents.read_only", default_agent, names, warnings)
         if spec:
@@ -1095,10 +1151,19 @@ def save_quota_state(exhausted: dict[str, dict]) -> Path:
     return path
 
 
+@contextmanager
+def quota_lock():
+    # Lock a stable sibling. Atomic replacement changes the inode of quota.json.
+    path = quota_state_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def mark_exhausted(agent: str, model: str | None = None, until: str | None = None, now: float | None = None) -> dict:
     now_ts = time.time() if now is None else now
     until_ts = parse_until(until, now=now_ts)
-    state = load_quota_state(now=now_ts)
     key = quota_key(agent, model)
     entry = {
         "agent": agent,
@@ -1107,21 +1172,24 @@ def mark_exhausted(agent: str, model: str | None = None, until: str | None = Non
         "until": format_iso(until_ts),
         "until_ts": round(until_ts, 3),
     }
-    state[key] = entry
-    path = save_quota_state(state)
+    with quota_lock():
+        state = load_quota_state(now=now_ts)
+        state[key] = entry
+        path = save_quota_state(state)
     return {"key": key, **entry, "state_file": str(path)}
 
 
 def clear_exhausted(agent: str, model: str | None = None, now: float | None = None) -> dict:
     now_ts = time.time() if now is None else now
-    state = load_quota_state(now=now_ts)
-    if agent == "all" and model is None:
-        removed = sorted(state.keys())
-        state = {}
-    else:
-        key = quota_key(agent, model)
-        removed = [key] if state.pop(key, None) is not None else []
-    path = save_quota_state(state)
+    with quota_lock():
+        state = load_quota_state(now=now_ts)
+        if agent == "all" and model is None:
+            removed = sorted(state.keys())
+            state = {}
+        else:
+            key = quota_key(agent, model)
+            removed = [key] if state.pop(key, None) is not None else []
+        path = save_quota_state(state)
     return {"removed": removed, "remaining": sorted(state.keys()), "state_file": str(path)}
 
 
@@ -1132,11 +1200,9 @@ def claude_only_kind(task: dict) -> str | None:
     return next((name for name in AGENTS["claude_only_kinds"] if name in words), None)
 
 
-def find_author(dispatch_id: str) -> dict | None:
-    """Agent and model that really ran `dispatch_id`, from the entries spawn.py logs. Never raises.
-
-    Other processes may be appending meanwhile, so a half-written or damaged line is skipped like any other line."""
-    needle, author = dispatch_id.encode(), None
+def logged_spawns(dispatch_id: str | None = None):
+    """Skip dry runs and damaged or incomplete lines, including a concurrent append."""
+    needle = dispatch_id.encode() if dispatch_id else b'"spawn"'
     try:
         with LOG.open("rb") as log:
             for line in log:
@@ -1146,16 +1212,25 @@ def find_author(dispatch_id: str) -> dict | None:
                     entry = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(entry, dict) or entry.get("source") != "spawn" or entry.get("dispatchId") != dispatch_id:
+                if (not isinstance(entry, dict) or entry.get("source") != "spawn" or entry.get("dry_run")
+                        or not entry.get("dispatchId") or dispatch_id and entry["dispatchId"] != dispatch_id):
                     continue
                 actual = entry.get("actual")
                 if isinstance(actual, dict) and isinstance(actual.get("agent"), str) and actual["agent"]:
-                    model = actual.get("model")
-                    author = {"agent": actual["agent"], "model": model if isinstance(model, str) else None}
-                    if isinstance(entry.get("topics"), list):
-                        author["topics"] = [name for name in entry["topics"] if isinstance(name, str)]
+                    yield entry
     except OSError:
-        return None
+        return
+
+
+def find_author(dispatch_id: str) -> dict | None:
+    """Agent and model that really ran `dispatch_id`, from the entries spawn.py logs."""
+    author = None
+    for entry in logged_spawns(dispatch_id):
+        actual = entry["actual"]
+        model = actual.get("model")
+        author = {"agent": actual["agent"], "model": model if isinstance(model, str) else None}
+        if isinstance(entry.get("topics"), list):
+            author["topics"] = [name for name in entry["topics"] if isinstance(name, str)]
     return author
 
 
@@ -1189,8 +1264,90 @@ def resolve_review_author(dispatch_id: str) -> tuple[str, dict] | None:
     return None
 
 
+def balance_path() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "jev/balance.sqlite3"
+
+
+def balance_snapshot() -> dict:
+    path = balance_path()
+    if path.is_file():
+        try:
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                return {(tier, signature): json.loads(scores)
+                        for tier, signature, scores in db.execute("SELECT tier, signature, scores FROM balance")}
+        except (sqlite3.Error, ValueError, OSError):
+            pass  # A missing or unreadable snapshot must never block planning.
+    return {}
+
+
+def pool_key(tier: int, pool: list[dict]) -> tuple[str, str]:
+    # Separate eligible sets so a temporarily unavailable member earns no catch-up credit.
+    signature = [(p["agent"], p.get("model"), p.get("effort"), p["weight"]) for p in pool]
+    return str(tier), json.dumps(signature, separators=(",", ":"))
+
+
+def pool_scores(scores, size: int) -> list[int]:
+    if isinstance(scores, list) and len(scores) == size and all(type(s) is int for s in scores):
+        return scores
+    return [0] * size
+
+
+def advance_pool(tier: int, pool: list[dict], balance: dict) -> tuple[dict, dict | None]:
+    """One smooth weighted round-robin step. Only the supplied snapshot changes."""
+    key = pool_key(tier, pool)
+    scores = pool_scores(balance.get(key), len(pool))
+    weights = [p["weight"] for p in pool]
+    scores = [s + w for s, w in zip(scores, weights)]
+    winner = max(range(len(pool)), key=scores.__getitem__)
+    scores[winner] -= sum(weights)
+    balance[key] = scores
+
+    def candidate(i):
+        return {k: v for k, v in pool[i].items() if k != "weight"}
+
+    chosen = candidate(winner)
+    others = [i for i, p in enumerate(pool) if (p["agent"], p["model"]) != (chosen["agent"], chosen["model"])]
+    alternate = candidate(max(others, key=lambda i: scores[i] + weights[i])) if others else None
+    return chosen, alternate
+
+
+def resolve_spec(spec: dict, tier: int, custom: dict) -> dict:
+    name, model, effort = spec["agent"], spec.get("model"), spec.get("effort")
+    if name in custom:
+        backend = custom[name]
+        return {"agent": name, "model": model or backend.get("model"), "effort": None, "launch": backend["launch"]}
+    row = TIERS[tier][name]
+    if name == "codex":
+        model = model or row["family"]
+        model = model if model.startswith("gpt-") else latest_codex_model(model)
+        effort = effort or row["reasoning_effort"]
+    else:
+        model = model or row["model"]
+    return {"agent": name, "model": model, "effort": effort}
+
+
+def eligible_pool(pool: list[dict], tier: int, excluded: set[str], browser: bool,
+                  failed: dict | None = None) -> list[dict]:
+    custom = AGENTS["custom"]
+    blocked = set(load_quota_state())
+    if failed:
+        blocked.add(quota_key(failed["agent"], failed.get("model")))
+    eligible = []
+    for spec in pool:
+        cand = resolve_spec(spec, tier, custom)
+        name, model = cand["agent"], cand["model"]
+        backend = custom.get(name, {})
+        if (name in blocked or quota_key(name, model) in blocked or quota_key(name, spec.get("model")) in blocked
+                or is_excluded(name, model, excluded) or (browser and backend.get("browser") is False)):
+            continue
+        if backend.get("health_url") and os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and not backend_is_up(backend["health_url"]):
+            continue
+        eligible.append({**cand, "weight": spec["weight"]})
+    return eligible
+
+
 def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, resolved: tuple[str, dict] | None,
-                 matched_topics: set[str], excluded_vendors: set[str]) -> dict:
+                 matched_topics: set[str], excluded_vendors: set[str], balance: dict | None = None) -> dict:
     """Which agent runs a task of this tier, with model and effort, and the other agent to use if its quota runs out.
 
     The tier is already final. An explicit agent, kind or topic can override the tier setting.
@@ -1210,19 +1367,41 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, r
 
     health_notes: list[str] = []
     needs_browser = task.get("browser") is True
+    pool_exclusions = excluded_vendors
+    if resolved and AGENTS["cross_vendor_review"] and forced not in agent_names and not (needs_browser and AGENTS["claude_only_browser"]):
+        author = resolved[1]
+        pool_exclusions = excluded_vendors | {vendor_of(author["agent"], author["model"])}
 
-    def first_up(name: str, label: str = "agent") -> str:
+    def weighted_choice(spec: dict, preview: bool = False) -> dict:
+        nonlocal balance
+        if balance is None:
+            balance = balance_snapshot()
+        pool = eligible_pool(spec["pool"], tier, pool_exclusions, needs_browser)
+        if not pool:
+            return {"agent": None, "model": None, "effort": None, "alternate": None, "why": None,
+                    "notes": [*health_notes, f"tier {tier} weighted pool has no eligible candidate"],
+                    "warning": warn or None, "escalate_to_user": True}
+        chosen, alternate = advance_pool(tier, pool, balance.copy() if preview else balance)
+        if preview:
+            return chosen
+        return {**chosen, "alternate": alternate, "weighted_pool": pool,
+                "why": f"tier {tier} weighted pool", "warning": warn or None, "notes": health_notes}
+
+    def first_up(name: str | dict, label: str = "agent") -> str | dict:
         """Follow when_down from `name` while it cannot handle browser tasks or its health check fails; built-in agents count as up."""
-        while name in custom:
+        while isinstance(name, str) and name in custom:
             backend = custom[name]
-            if needs_browser and backend.get("browser") is False:
-                next_name = backend.get("when_down", "claude")
+            next_name = backend.get("when_down", "claude")
+            target = "weighted pool" if is_pool(next_name) else next_name
+            if is_pool(next_name) and excluded({"agent": name}):
+                health_notes.append(f"{name}: excluded vendor, using {target}")
+                name = next_name
+            elif needs_browser and backend.get("browser") is False:
                 prefix = f"{label} {name}" if label != "agent" else name
-                health_notes.append(f"{prefix}: no browser, using {next_name}")
+                health_notes.append(f"{prefix}: no browser, using {target}")
                 name = next_name
             elif os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and (health_url := backend.get("health_url")) and not backend_is_up(health_url):
-                next_name = backend.get("when_down", "claude")
-                health_notes.append(f"{label} {name} down: trying {next_name}")
+                health_notes.append(f"{label} {name} down: trying {target}")
                 name = next_name
             else:
                 break
@@ -1240,22 +1419,25 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, r
                     break
                 capped.append({**out, "max_concurrent": backend["max_concurrent"]})
                 name, model = first_up(backend.get("overflow", "claude"), "overflow agent"), None
+                if is_pool(name):
+                    out = weighted_choice(name, preview=True)
+                    if not out["agent"]:
+                        out = None
+                    break
             else:
                 out = defaults[name]
             for entry in reversed(capped):
                 out = {**entry, "overflow": out}
             return out
-        out = dict(defaults[name])
-        if model:
-            out["model"] = latest_codex_model(model) if name == "codex" and not model.startswith("gpt-") else model
-        out["effort"] = spec.get("effort") or out["effort"]
-        return out
+        return resolve_spec(spec, tier, custom)
 
     def excluded(candidate: dict) -> bool:
-        return is_excluded(candidate["agent"], candidate.get("model"), excluded_vendors)
+        return not candidate["agent"] or is_excluded(candidate["agent"], candidate.get("model"), excluded_vendors)
 
     def resolve_candidate(cand_spec: dict, label: str = "quota_chain agent") -> dict:
         cand_name = first_up(cand_spec["agent"], label)
+        if is_pool(cand_name):
+            return weighted_choice(cand_name, preview=True)
         if cand_name != cand_spec["agent"]:
             cand_spec = {"agent": cand_name}
         return launch(cand_spec)
@@ -1291,7 +1473,7 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, r
     topic_spec = topic_routes[routed_topic] if routed_topic else None
     pinned = False
     if forced in agent_names:
-        spec = spec if spec["agent"] == forced else {"agent": forced}
+        spec = spec if spec.get("agent") == forced else {"agent": forced}
         why, pinned = f"asked for {forced}: {task.get('agent_reason') or 'no reason given'}", True
         if exception:
             if forced != only_agent:
@@ -1299,7 +1481,7 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, r
         elif topic_spec and forced != topic_spec["agent"]:
             warn = f"warning: task asked for {forced}, overriding agents.topics (topic {routed_topic} {topic_scores[routed_topic]})"
     elif exception:
-        spec = only_spec if only_spec else (spec if spec["agent"] == "claude" else {"agent": "claude"})
+        spec = only_spec if only_spec else (spec if spec.get("agent") == "claude" else {"agent": "claude"})
         why, pinned = exception, True
     elif topic_spec:
         spec = topic_spec
@@ -1375,7 +1557,11 @@ def choose_agent(task: dict, tier: int, topic_scores: dict[str, float] | None, r
                         "why": reason, "warning": warn or None, "notes": health_notes}
             health_notes.append(reason)
 
+    if is_pool(spec):
+        return weighted_choice(spec)
     name = first_up(spec["agent"])
+    if is_pool(name):
+        return weighted_choice(name)
     if name != spec["agent"]:
         spec = {"agent": name}
     had_health_fallback = bool(health_notes)
@@ -1482,7 +1668,8 @@ def choose_second_opinion(task: dict, tier: int, risky: float | None, excluded_v
     return {**out, "read_only": True, "reason": ", ".join(triggers)}
 
 
-def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict | None = None, notices: list[str] | None = None) -> dict:
+def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict | None = None, notices: list[str] | None = None,
+           balance: dict | None = None) -> dict:
     tid = task["id"]
     reasons: list[str] = list(notices or [])
     risky = unclear = None
@@ -1599,7 +1786,11 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
             excluded_vendors.update(vendors)
         elif topic not in (topic_scores or {}):
             reasons.append(f"warning: no Jev score for {topic}, skipping agents.exclude_vendors.{topic}")
-    agent = choose_agent(task, tier, topic_scores, resolved, matched_topics, excluded_vendors)
+    clarify_first = unclear is not None and unclear >= POLICY["unclear_threshold"]
+    if balance is not None and (clarify_first or escalate_to_user):
+        balance = balance.copy()
+    agent = choose_agent(task, tier, topic_scores, resolved, matched_topics, excluded_vendors, balance)
+    escalate_to_user = escalate_to_user or agent.get("escalate_to_user", False)
     reasons.extend(agent["notes"])
     if agent["why"]:
         reasons.append(f"agent {agent['agent']} ({agent['model']}): {agent['why']}")
@@ -1618,11 +1809,11 @@ def decide(task: dict, answers: dict | None, error: str | None, skill_hint: dict
         "model": agent["model"],
         "effort": agent["effort"],
         "alternate": agent["alternate"],
-        **{key: agent[key] for key in ("launch", "max_concurrent", "overflow") if key in agent},
+        **{key: agent[key] for key in ("launch", "max_concurrent", "overflow", "weighted_pool") if key in agent},
         **({"second_opinion": second_opinion} if second_opinion else {}),
         "risky": risky,
         "unclear": unclear,
-        "clarify_first": unclear is not None and unclear >= POLICY["unclear_threshold"],
+        "clarify_first": clarify_first,
         "escalate_to_user": escalate_to_user,
         "reasons": reasons,
         "probabilities": None if answers is None else {k: round(v, 2) for k, v in probabilities.items()},
@@ -1640,6 +1831,7 @@ def agents_summary() -> dict | None:
     named = lambda tiers: {str(tier): spec for tier, spec in sorted(tiers.items())}
     return {
         "default": AGENTS["default"],
+        **({"weights": AGENTS["weights"]} if AGENTS.get("weights") else {}),
         "tiers": named(AGENTS["tiers"]),
         "read_only_tiers": named(AGENTS["read_only_tiers"]),
         "claude_only": {"topics": AGENTS["claude_only_topics"], "kinds": AGENTS["claude_only_kinds"],
@@ -1731,7 +1923,10 @@ def _route_tasks(tasks: list[dict]) -> tuple[dict, bool]:
         skill_hints = {tid: future.result() if future.done() and not future.exception() else None for tid, future in hint_futures.items()}
     pending_hints = any(not future.done() for future in hint_futures.values())
     pool.shutdown(wait=False)
-    decisions = [decide(task, answers, error, skill_hints.get(task["id"]), notices) for task in tasks]
+    has_pools = (any(is_pool(spec) for key in ("tiers", "read_only_tiers") for spec in AGENTS[key].values())
+                 or any(is_pool(agent.get(link)) for agent in AGENTS["custom"].values() for link in ("when_down", "overflow")))
+    balance = balance_snapshot() if has_pools else {}
+    decisions = [decide(task, answers, error, skill_hints.get(task["id"]), notices, balance) for task in tasks]
     task_warnings = [f"task {d['id']}: {line[len('warning: '):]}" for d in decisions for line in d["reasons"] if line.startswith("warning: ")]
     elapsed_ms = int((time.monotonic() - started) * 1000)
 

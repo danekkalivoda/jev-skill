@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
 import route
@@ -122,7 +122,7 @@ def count_used(state: sqlite3.Connection, host: str, agent: str, config: dict) -
 
 
 def select_agent(name: str, custom: dict, state: sqlite3.Connection, host: str,
-                 excluded_vendors: set[str] | None = None) -> tuple[str, list[dict]]:
+                 excluded_vendors: set[str] | None = None, browser: bool = False) -> tuple[str | dict, list[dict]]:
     reasons = []
     visited = set()
     while name in custom:
@@ -132,17 +132,74 @@ def select_agent(name: str, custom: dict, state: sqlite3.Connection, host: str,
         config = custom[name]
         url = config.get("health_url")
         cap = config.get("max_concurrent")
-        if url and os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and not route.backend_is_up(url):
+        if browser and config.get("browser") is False and route.is_pool(config.get("when_down")):
+            reason, target = "no browser", config.get("when_down", "claude")
+        elif route.is_pool(config.get("when_down")) and route.is_excluded(name, None, excluded_vendors, custom):
+            reason, target = "excluded vendor", config["when_down"]
+        elif url and os.environ.get("JEV_SKIP_AGENT_HEALTH") != "1" and not route.backend_is_up(url):
             reason, target = "down", config.get("when_down", "claude")
         elif cap is not None and count_used(state, host, name, config) >= cap:
             reason, target = "overflow", config.get("overflow", "claude")
         else:
             break
+        if route.is_pool(target):
+            reasons.append({"agent": name, "why": reason, "next": None})
+            return target, reasons
         if excluded_vendors and route.is_excluded(target, None, excluded_vendors, custom):
             raise RuntimeError(f"{name} {reason}: fallback to {target} can use an excluded vendor")
         reasons.append({"agent": name, "why": reason, "next": target})
         name = target
     return name, reasons
+
+
+@contextmanager
+def worker_state(dry_run: bool):
+    path = route.balance_path().with_name("workers.sqlite3")
+    environment = os.environ.get("ORCA_ENVIRONMENT") or "local"
+    pairing = os.environ.get("ORCA_PAIRING_CODE") or ""
+    host = hashlib.sha256(json.dumps([environment, pairing]).encode()).hexdigest()
+    if not dry_run:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(":memory:" if dry_run else path, timeout=150)) as state, state:
+        if dry_run and path.is_file():
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as source:
+                source.backup(state)
+        state.execute("CREATE TABLE IF NOT EXISTS workers (host TEXT, agent TEXT, dispatch TEXT, PRIMARY KEY (host, dispatch))")
+        # Serialize custom capacity checks and launch so parallel helpers cannot claim the same slot.
+        state.execute("BEGIN IMMEDIATE")
+        yield state, host
+
+
+@contextmanager
+def balance_transaction():
+    path = route.balance_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS balance (tier TEXT, signature TEXT, scores TEXT, PRIMARY KEY (tier, signature))")
+        yield db
+
+
+@contextmanager
+def reserve_pool(tier: int, pool: list[dict]):
+    """Reserve against fresh scores. Never hold a SQLite balance lock during worker startup."""
+    key = route.pool_key(tier, pool)
+    with balance_transaction() as db:
+        row = db.execute("SELECT scores FROM balance WHERE tier=? AND signature=?", key).fetchone()
+        before = route.pool_scores(json.loads(row[0]) if row else None, len(pool))
+        balance = {key: before}
+        chosen, _ = route.advance_pool(tier, pool, balance)
+        after = balance[key]
+        db.execute("INSERT OR REPLACE INTO balance VALUES (?, ?, ?)", (*key, json.dumps(after)))
+    try:
+        yield chosen
+    except BaseException:
+        # Reverse just our delta. Other launches may have committed against this set in the meantime.
+        with balance_transaction() as db:
+            row = db.execute("SELECT scores FROM balance WHERE tier=? AND signature=?", key).fetchone()
+            scores = [s + b - a for s, b, a in zip(json.loads(row[0]), before, after)]
+            db.execute("UPDATE balance SET scores=? WHERE tier=? AND signature=?", (json.dumps(scores), *key))
+        raise
 
 
 def remote_accepts_terminal(server: str) -> bool:
@@ -291,7 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tier", type=int, choices=range(len(route.TIERS)), help="Minimum tier floor (0-3)")
     parser.add_argument("--min-tier-reason", help="Reason for --min-tier (required when --min-tier is set)")
     parser.add_argument("--on", metavar="SERVER", help="Remote Orca server for worker-start")
-    parser.add_argument("--use-alternate", action="store_true", help="Re-route, record quota exhaustion, and start decision['alternate'] (usage-limit retry only)")
+    parser.add_argument("--use-alternate", action="store_true", help="Record quota exhaustion and start an eligible alternative (usage-limit retry only)")
+    parser.add_argument("--failed-dispatch", help="Dispatch ID that hit its quota (with --use-alternate)")
     parser.add_argument("--until", help="Quota reset time for --use-alternate (e.g. '3pm', '5h', ISO-8601; default 5h)")
     parser.add_argument("--reviews", metavar="DISPATCH_ID", help="Dispatch ID of the work this worker reviews/checks (logged; also picks the reviewer when agents.cross_vendor_review is set)")
     parser.add_argument("--override-agent", help="Explicit agent named by the user (requires --override-model and --user-said)")
@@ -312,6 +370,7 @@ def log_spawn(
     dispatch_id: str | None,
     is_override: bool,
     topics: list[str] | None = None,
+    weighted: bool = False,
 ) -> None:
     entry: dict = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -330,6 +389,9 @@ def log_spawn(
     }
     if args.item is not None:
         entry["item"] = args.item
+    if weighted and getattr(args, "brief_hash", None):
+        entry["brief_hash"] = args.brief_hash
+        entry["worktree"] = args.worktree
     if topics:
         entry["topics"] = topics
     if is_override:
@@ -341,6 +403,24 @@ def log_spawn(
         route.log_entry(entry)
     except Exception:
         pass
+
+
+def failed_spawn(args: argparse.Namespace) -> dict | None:
+    """Match only real prior starts, including older logs without a brief hash."""
+    match = None
+    for entry in route.logged_spawns(args.failed_dispatch):
+        if not args.failed_dispatch and (
+            entry.get("task_title") != args.task_title or entry.get("item") != args.item
+            or entry.get("cwd", os.getcwd()) != os.getcwd() or entry.get("worktree", args.worktree) != args.worktree
+            or entry.get("brief_hash", args.brief_hash) != args.brief_hash
+        ):
+            continue
+        match = entry
+    return match
+
+
+def has_spill_pool(agent: str, custom: dict) -> bool:
+    return any(route.is_pool(custom.get(agent, {}).get(k)) for k in ("overflow", "when_down"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -357,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.until and not args.use_alternate:
         parser.error("--until requires --use-alternate")
+    if args.failed_dispatch is not None and (not args.use_alternate or not args.failed_dispatch.strip()):
+        parser.error("--failed-dispatch requires a dispatch ID and --use-alternate")
     if args.until:
         try:
             route.parse_until(args.until)
@@ -389,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--min-tier requires --min-tier-reason")
 
     decision: dict | None = None
+    weighted_pool = failed = None
     if is_override:
         agent = args.override_agent.strip()
         model: str | None = args.override_model.strip()
@@ -398,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         hint_name: str | None = None
         requested = {"agent": agent, "model": model, "effort": None, "tier": None}
     else:
+        args.brief_hash = hashlib.sha256(brief.encode()).hexdigest()
         task: dict = {"id": "t1", "brief": brief}
         if args.kind:
             task["kind"] = args.kind
@@ -425,139 +509,140 @@ def main(argv: list[str] | None = None) -> int:
         req_agent = decision["agent"]
         req_model = decision.get("model") or (custom[req_agent].get("model") if req_agent in custom else None)
         requested = {"agent": req_agent, "model": req_model, "effort": decision.get("effort"), "tier": tier}
+        weighted_pool = decision.get("weighted_pool")
+        agent, model, effort = req_agent, req_model, decision.get("effort")
         if args.use_alternate:
-            alt = decision.get("alternate")
-            if not alt:
-                print("spawn.py: --use-alternate requested, but decision has no alternate (alternate is null)", file=sys.stderr)
+            previous = failed_spawn(args)
+            if not previous and (args.failed_dispatch or weighted_pool is not None or has_spill_pool(agent, custom)):
+                print("spawn.py: no matching prior launch for --use-alternate; supply a valid --failed-dispatch", file=sys.stderr)
                 return 1
+            failed = previous["actual"] if previous else requested
+            # A full Studio may have dispatched a cloud model even though the plan still says Studio.
+            if previous and agent in custom and failed["agent"] != agent:
+                # Health and browser skips resolve in route.py, before a startup chain exists.
+                step = (previous.get("chain") or [{}])[-1]
+                link = "overflow" if step.get("why") == "overflow" else "when_down"
+                target = custom.get(step.get("agent", agent), {}).get(link)
+                if route.is_pool(target):
+                    weighted_pool = target["pool"]
+            if weighted_pool is None:
+                alt = decision.get("alternate")
+                if not alt:
+                    print("spawn.py: --use-alternate requested, but decision has no alternate (alternate is null)", file=sys.stderr)
+                    return 1
+                if (agent, model) == (failed["agent"], failed.get("model")):
+                    agent, model, effort = alt["agent"], alt.get("model"), alt.get("effort")
+                reasons.append(f"using alternate {agent} ({model})")
             if not args.dry_run:
                 try:
-                    marked = route.mark_exhausted(req_agent, req_model, until=args.until)
+                    marked = route.mark_exhausted(failed["agent"], failed.get("model"), until=args.until)
                     reasons.append(f"marked quota exhausted: {marked['key']} until {marked['until']}")
                 except OSError as error:
                     print(f"spawn.py: warning: could not save quota state: {error}", file=sys.stderr)
-            agent = alt["agent"]
-            model = alt.get("model")
-            effort = alt.get("effort")
-            reasons.append(f"using alternate {agent} ({model})")
-        else:
-            agent = req_agent
-            model = decision.get("model")
-            effort = decision.get("effort")
         hint_name = skill_hint_name(decision.get("skill_hint"))
 
     excluded_vendors = set((decision or {}).get("excluded_vendors", []))
     topics = (decision or {}).get("matched_topics")
+    alternate = (decision or {}).get("alternate")
     chain: list[dict] = []
-    if args.on and agent in custom and not remote_accepts_terminal(args.on):
-        # Skip local capacity checks and never leave an unattached remote terminal.
-        skipped = set()
-        while agent in custom:
-            skipped.add(agent)
-            target = custom[agent].get("when_down", custom[agent].get("overflow", "claude"))
-            if target in skipped:
-                target = "claude"
-            if route.is_excluded(target, None, excluded_vendors, custom):
-                print(f"spawn.py: remote fallback to {target} can use an excluded vendor", file=sys.stderr)
-                return 1
-            chain.append({"agent": agent, "why": "remote_terminal_unsupported", "next": target})
-            reasons.append(f"{agent}: --on {args.on} cannot reuse --terminal, using {target}")
-            agent = target
-        model, effort = builtin_model_effort(agent, tier if tier is not None else 1)
-
-    if args.dry_run:
-        if agent in custom:
-            final_model = model or custom[agent].get("model")
-            preview: object = {
-                "terminal_create": custom_launch_command(custom[agent]),
-                "worker_start": ["orca", *build_dispatch_args(args, agent, terminal="<handle>")],
-            }
-        else:
-            final_model = model
-            preview = ["orca", *build_dispatch_args(args, agent, model=model, effort=effort)]
-        log_spawn(
-            args,
-            requested=requested,
-            actual={"agent": agent, "model": final_model, "effort": effort},
-            chain=chain,
-            reasons=reasons,
-            dispatch_id=None,
-            is_override=is_override,
-            topics=topics,
-        )
-        print(json.dumps({
-            "dry_run": True,
-            "agent": agent,
-            "model": final_model,
-            "effort": effort,
-            "tier": tier,
-            "reasons": reasons,
-            "skill_hint": hint_name,
-            "alternate": decision.get("alternate") if decision else None,
-            "command": preview,
-            "dispatchId": None,
-        }, ensure_ascii=False))
-        return 0
-
-    if decision is not None:
-        append_skill_hint(spec_path, decision.get("skill_hint"))
-
-    final_agent = agent
-    final_model = model
-    final_effort = effort
+    level = tier if tier is not None else 1
+    terminal = dispatch = None
     try:
-        if agent in custom:
-            state_dir = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "jev"
-            environment = os.environ.get("ORCA_ENVIRONMENT") or "local"
-            pairing = os.environ.get("ORCA_PAIRING_CODE") or ""
-            host = hashlib.sha256(json.dumps([environment, pairing]).encode()).hexdigest()
-            state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with closing(sqlite3.connect(state_dir / "workers.sqlite3", timeout=150)) as state, state:
-                state.execute("CREATE TABLE IF NOT EXISTS workers (host TEXT, agent TEXT, dispatch TEXT, PRIMARY KEY (host, dispatch))")
-                # Serialize count and start across concurrent helpers so they cannot claim the same slot.
-                state.execute("BEGIN IMMEDIATE")
-                final_agent, chain = select_agent(agent, custom, state, host, excluded_vendors)
-                if final_agent != agent:
-                    for step in chain:
-                        reasons.append(f"{step['agent']} {step['why']} -> {step['next']}")
-                    if final_agent in custom:
-                        final_model = custom[final_agent].get("model")
-                        final_effort = None
-                    else:
-                        final_model, final_effort = builtin_model_effort(final_agent, tier if tier is not None else 1)
+        with ExitStack() as stack:
+            needs_terminal = (any(p["agent"] in custom for p in weighted_pool)
+                              if weighted_pool is not None else agent in custom)
+            remote_skip = needs_terminal and args.on and not remote_accepts_terminal(args.on)
+            state = None
+            if remote_skip and weighted_pool is None:
+                # A remote-owned worker cannot attach to a custom terminal.
+                skipped = set()
+                while agent in custom:
+                    skipped.add(agent)
+                    target = custom[agent].get("when_down", custom[agent].get("overflow", "claude"))
+                    if route.is_pool(target):
+                        chain.append({"agent": agent, "why": "remote_terminal_unsupported", "next": None})
+                        weighted_pool = target["pool"]
+                        break
+                    if target in skipped:
+                        target = "claude"
+                    if route.is_excluded(target, None, excluded_vendors, custom):
+                        raise RuntimeError(f"remote fallback to {target} can use an excluded vendor")
+                    chain.append({"agent": agent, "why": "remote_terminal_unsupported", "next": target})
+                    agent = target
+                if weighted_pool is None:
+                    model, effort = builtin_model_effort(agent, level)
+            elif needs_terminal and not remote_skip and (not args.dry_run or weighted_pool is not None or has_spill_pool(agent, custom)):
+                state, host = stack.enter_context(worker_state(args.dry_run))
+                if weighted_pool is None:
+                    target, chain = select_agent(agent, custom, state, host, excluded_vendors, args.browser)
+                    if route.is_pool(target):
+                        weighted_pool = target["pool"]
+                    elif target != agent:
+                        agent = target
+                        if agent in custom:
+                            model, effort = custom[agent].get("model"), None
+                        else:
+                            model, effort = builtin_model_effort(agent, level)
+
+            if weighted_pool is not None:
+                if args.reviews and route.AGENTS.get("cross_vendor_review") and not (decision or {}).get("weighted_pool"):
+                    # A custom reviewer may fill up between planning and dispatch.
+                    author = route.resolve_review_author(args.reviews.strip())
+                    if author:
+                        excluded_vendors.add(route.vendor_of(author[1]["agent"], author[1]["model"]))
+                pool = route.eligible_pool(weighted_pool, level, excluded_vendors, args.browser, failed)
+                available = []
+                for item in pool:
+                    name = item["agent"]
+                    if name in custom:
+                        cap = custom[name].get("max_concurrent")
+                        if remote_skip or (cap and count_used(state, host, name, custom[name]) >= cap):
+                            continue
+                    available.append(item)
+                if not available:
+                    print(f"spawn.py: escalate_to_user: tier {level} weighted pool has no eligible candidate", file=sys.stderr)
+                    return 2
+                if args.dry_run:
+                    chosen, alternate = route.advance_pool(level, available, route.balance_snapshot())
                 else:
-                    final_model = model or custom[final_agent].get("model")
-                terminal, dispatch = start_worker(args, final_agent, custom, model=final_model, effort=final_effort, tier=tier)
-                if final_agent in custom:
-                    state.execute("INSERT INTO workers VALUES (?, ?, ?)", (host, final_agent, dispatch))
-        else:
-            terminal, dispatch = start_worker(args, final_agent, custom, model=final_model, effort=final_effort, tier=tier)
-    except (RuntimeError, OSError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+                    chosen = stack.enter_context(reserve_pool(level, available))
+                agent, model, effort = chosen["agent"], chosen["model"], chosen["effort"]
+                if chain:
+                    chain[-1]["next"] = agent
+                elif not failed:
+                    requested = {"agent": agent, "model": model, "effort": effort, "tier": tier}
+                reasons.append(f"weighted pool selected {agent} ({model})")
+            for step in chain:
+                reasons.append(f"{step['agent']} {step['why']} -> {step['next']}")
+            if agent in custom:
+                model = model or custom[agent].get("model")
+            if args.dry_run:
+                if agent in custom:
+                    preview = {"terminal_create": custom_launch_command(custom[agent]),
+                               "worker_start": ["orca", *build_dispatch_args(args, agent, terminal="<handle>")]}
+                else:
+                    preview = ["orca", *build_dispatch_args(args, agent, model=model, effort=effort)]
+            else:
+                if state is not None and agent not in custom:
+                    state.commit()  # No local slot needed while a cloud worker starts.
+                if decision is not None:
+                    append_skill_hint(spec_path, decision.get("skill_hint"))
+                terminal, dispatch = start_worker(args, agent, custom, model=model, effort=effort, tier=tier)
+                if agent in custom:
+                    state.execute("INSERT INTO workers VALUES (?, ?, ?)", (host, agent, dispatch))
+    except (RuntimeError, OSError, KeyError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         print(f"spawn.py: {error}", file=sys.stderr)
         return 1
 
-    log_spawn(
-        args,
-        requested=requested,
-        actual={"agent": final_agent, "model": final_model, "effort": final_effort},
-        chain=chain,
-        reasons=reasons,
-        dispatch_id=dispatch,
-        is_override=is_override,
-        topics=topics,
-    )
-    print(json.dumps({
-        "agent": final_agent,
-        "model": final_model,
-        "effort": final_effort,
-        "tier": tier,
-        "reasons": reasons,
-        "why": chain[0]["why"] if chain else "ok",
-        "chain": chain,
-        "skill_hint": hint_name,
-        "terminal": terminal,
-        "dispatchId": dispatch,
-    }, ensure_ascii=False))
+    actual = {"agent": agent, "model": model, "effort": effort}
+    log_spawn(args, requested=requested, actual=actual, chain=chain, reasons=reasons,
+              dispatch_id=dispatch, is_override=is_override, topics=topics, weighted=weighted_pool is not None)
+    result = {**actual, "tier": tier, "reasons": reasons, "skill_hint": hint_name, "dispatchId": dispatch}
+    if args.dry_run:
+        result.update(dry_run=True, alternate=alternate, command=preview)
+    else:
+        result.update(why=chain[0]["why"] if chain else "ok", chain=chain, terminal=terminal)
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
